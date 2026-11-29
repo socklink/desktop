@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SockLink",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "identifier": "com.adhil.pzync",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -44,6 +44,9 @@
     ],
     "linux": {
       "deb": {
+        "conflicts": ["pzync"],
+        "replaces": ["pzync"],
+        "provides": ["pzync"],
         "depends": [
           "scrot",
           "xdotool",
@@ -63,7 +66,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQxNjE5RENGMDc5OUZEQjUKUldTMS9aa0h6NTFoUWQ5Z1lkQmNranZKRUhpd1ZHcnNrdEw3eGY3ZTNjTmVONnJhWDgrd2FCRy8K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI1QjE1NEQxNzA4N0QzRDQKUldUVTA0ZHcwVlN4SmNmT2RoWkVpWEJqSGI4MkVFWTAwd0VrSGVBYWxlWVFpVmlPZDUwRDNicEoK",
       "endpoints": [
         "https://raw.githubusercontent.com/pzynk/desktop/refs/heads/main/release/latest.json"
       ]
