@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libdbus-1-dev pkg-config
+      - run: npm ci
+      - run: npm run build
+      # test_get_volume needs a real audio server, which runners don't have.
+      - name: Rust tests
+        if: runner.os == 'Linux'
+        run: cargo test --lib --locked -- --skip test_get_volume
+        working-directory: src-tauri
+      - name: Rust check
+        if: runner.os == 'Windows'
+        run: cargo check --locked
+        working-directory: src-tauri
