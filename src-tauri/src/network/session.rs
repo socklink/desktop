@@ -31,7 +31,37 @@ pub struct SessionContext {
     pub clipboard_lock: Arc<Mutex<()>>,
 }
 
+/// Latest authenticated session per device. A phone that drops off Wi-Fi reconnects
+/// within seconds, while the old session can linger until TCP keepalive gives up on it.
+/// Without this, that old session's teardown would wipe the state of the live one.
+fn session_generations() -> &'static Mutex<std::collections::HashMap<String, u64>> {
+    static GENERATIONS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    GENERATIONS.get_or_init(Default::default)
+}
+
+fn begin_generation(device_id: &str) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    session_generations()
+        .lock()
+        .expect("session generations mutex poisoned")
+        .insert(device_id.to_string(), generation);
+    generation
+}
+
+/// True while no newer session for `device_id` has replaced `generation`.
+fn is_current_generation(device_id: &str, generation: u64) -> bool {
+    session_generations()
+        .lock()
+        .expect("session generations mutex poisoned")
+        .get(device_id)
+        .map(|g| *g == generation)
+        .unwrap_or(true)
+}
+
 struct ActiveConnectionGuard {
+    generation: u64,
     device_id: String,
     active_connections: Arc<Mutex<std::collections::HashSet<String>>>,
     active_streams: Arc<Mutex<std::collections::HashMap<String, TcpStream>>>,
@@ -49,6 +79,7 @@ impl ActiveConnectionGuard {
         active_ips: Arc<Mutex<std::collections::HashMap<String, IpAddr>>>,
         app: AppHandle,
     ) -> Self {
+        let generation = begin_generation(&device_id);
         active_ips
             .lock()
             .expect("active ips mutex poisoned")
@@ -63,10 +94,15 @@ impl ActiveConnectionGuard {
             let mut streams = active_streams
                 .lock()
                 .expect("active streams mutex poisoned");
-            streams.insert(device_id.clone(), stream);
+            // The phone has reconnected, so the previous session is dead weight even if
+            // the network has not told us yet. Closing it frees its proxy slot at once.
+            if let Some(stale) = streams.insert(device_id.clone(), stream) {
+                let _ = stale.shutdown(std::net::Shutdown::Both);
+            }
         }
         app.emit("active-connections-changed", ()).ok();
         Self {
+            generation,
             device_id,
             active_connections,
             active_streams,
@@ -78,6 +114,10 @@ impl ActiveConnectionGuard {
 
 impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
+        // A newer session now owns this device's entries; leave them alone.
+        if !is_current_generation(&self.device_id, self.generation) {
+            return;
+        }
         {
             let mut active = self
                 .active_connections
@@ -113,6 +153,10 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 /// Unauthenticated peers get this long per handshake message.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Authenticated sessions may idle this long between messages.
+/// How far (in microseconds) the real playback position may drift from what the phone
+/// extrapolates before a fresh MediaState is pushed.
+const POSITION_DRIFT_US: i128 = 2_000_000;
+
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn run_session(stream: TcpStream, remote_ip: IpAddr, ctx: SessionContext) -> Result<(), String> {
@@ -151,7 +195,8 @@ fn run_session(stream: TcpStream, remote_ip: IpAddr, ctx: SessionContext) -> Res
                     ctx.active_ips.clone(),
                     ctx.app.clone(),
                 );
-                return keep_session_open(&mut reader, &mut writer, &ctx, device_id, remote_ip);
+                let generation = _guard.generation;
+                return keep_session_open(&mut reader, &mut writer, &ctx, device_id, remote_ip, Some(generation));
             }
 
             write_line_json(&mut writer, &ServerMessage::PairRequired)?;
@@ -164,8 +209,17 @@ fn run_session(stream: TcpStream, remote_ip: IpAddr, ctx: SessionContext) -> Res
         } => {
             return finish_pair_request(&mut reader, &mut writer, &ctx, device_id, name, commit, remote_ip);
         }
+        ClientMessage::CameraStreamAttach { token } => {
+            return attach_camera_stream(reader, remote_ip, &ctx, &token);
+        }
+        ClientMessage::MicStreamAttach { token } => {
+            return attach_mic_stream(reader, remote_ip, &ctx, &token);
+        }
+        ClientMessage::AudioStreamAttach { token } => {
+            return attach_audio_stream(reader, remote_ip, &ctx, &token);
+        }
         _ => {
-            return Err("Expected Hello or PairRequest".to_string());
+            return Err("Expected Hello, PairRequest, or stream attach".to_string());
         }
     };
 
@@ -205,6 +259,78 @@ fn validate_token(
     } else {
         Ok(false)
     }
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    ab.len() == bb.len() && ab.iter().zip(bb).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn attach_camera_stream(
+    reader: BufReader<TcpStream>,
+    remote_ip: IpAddr,
+    ctx: &SessionContext,
+    presented_token: &str,
+) -> Result<(), String> {
+    let sender = {
+        let state = ctx.app.state::<AppState>();
+        let guard = state.pending_camera_stream.lock().unwrap();
+        let Some(ref slot) = *guard else {
+            return Err("No pending camera stream".to_string());
+        };
+        if slot.allowed_ip != remote_ip || slot.token.is_empty() || !ct_eq_str(presented_token, &slot.token) {
+            return Err("Unauthorized camera stream attach".to_string());
+        }
+        slot.sender.clone()
+    };
+    let raw_stream = reader.into_inner();
+    sender
+        .try_send(raw_stream)
+        .map_err(|_| "Camera stream channel already occupied or closed".to_string())
+}
+
+fn attach_mic_stream(
+    reader: BufReader<TcpStream>,
+    remote_ip: IpAddr,
+    ctx: &SessionContext,
+    presented_token: &str,
+) -> Result<(), String> {
+    let sender = {
+        let state = ctx.app.state::<AppState>();
+        let guard = state.pending_mic_stream.lock().unwrap();
+        let Some(ref slot) = *guard else {
+            return Err("No pending microphone stream".to_string());
+        };
+        if slot.allowed_ip != remote_ip || slot.token.is_empty() || !ct_eq_str(presented_token, &slot.token) {
+            return Err("Unauthorized microphone stream attach".to_string());
+        }
+        slot.sender.clone()
+    };
+    let raw_stream = reader.into_inner();
+    sender
+        .try_send(raw_stream)
+        .map_err(|_| "Microphone stream channel already occupied or closed".to_string())
+}
+
+fn attach_audio_stream(
+    reader: BufReader<TcpStream>,
+    remote_ip: IpAddr,
+    ctx: &SessionContext,
+    presented_token: &str,
+) -> Result<(), String> {
+    let running = {
+        let state = ctx.app.state::<AppState>();
+        let guard = state.audio_stream_server.lock().unwrap();
+        let Some(ref srv) = *guard else {
+            return Err("Audio stream server is not active".to_string());
+        };
+        srv.authorize_attach(remote_ip, presented_token)
+            .ok_or_else(|| "Unauthorized audio stream attach".to_string())?
+    };
+    let raw_stream = reader.into_inner();
+    crate::system::audio::serve_attached_stream(raw_stream, running);
+    Ok(())
 }
 
 fn finish_pair_request(
@@ -297,7 +423,7 @@ fn finish_pair_request(
                 ctx.active_ips.clone(),
                 ctx.app.clone(),
             );
-            keep_session_open(reader, writer, ctx, device_id, remote_ip)
+            keep_session_open(reader, writer, ctx, device_id, remote_ip, None)
         }
         PairDecision::Reject => write_line_json(
             writer,
@@ -314,13 +440,16 @@ fn keep_session_open(
     ctx: &SessionContext,
     peer_device_id: String,
     peer_ip: IpAddr,
+    generation: Option<u64>,
 ) -> Result<(), String> {
     let writer_clone = Arc::new(Mutex::new(writer.try_clone().map_err(|e| e.to_string())?));
-    // Now authenticated: allow normal idle time between messages.
+    // Now authenticated: an idle session is normal, so there is no read timeout. A peer
+    // that has vanished is detected by TCP keepalive on the public socket (see
+    // `tls::enable_keepalive`), which closes this session's stream.
     reader
         .get_ref()
-        .set_read_timeout(Some(SESSION_TIMEOUT))
-        .map_err(|e| format!("Could not set read timeout: {e}"))?;
+        .set_read_timeout(None)
+        .map_err(|e| format!("Could not clear read timeout: {e}"))?;
     // A peer that stops draining the socket must not hang file sends forever.
     reader
         .get_ref()
@@ -428,6 +557,9 @@ fn keep_session_open(
             player: String,
         }
         let mut last_key: Option<MediaKey> = None;
+        // Where the phone thinks playback is: its media session advances the position by
+        // itself while playing, so we only need to speak up when reality drifts from that.
+        let mut last_pushed_position_us: i64 = 0;
         let mut last_position_push = std::time::Instant::now();
         let mut last_system_volume: Option<(f64, bool)> = None;
 
@@ -493,16 +625,26 @@ fn keep_session_open(
                     volume_pct: (state.volume * 100.0).round() as i32,
                     player: state.player.clone(),
                 };
-                // Send if core metadata changed, or if position is stale (> 3s) during playback
+                // Send if core metadata changed, or if the position no longer matches what the
+                // phone extrapolates (a seek, or a stalled player). Steady playback sends
+                // nothing, so the phone is not woken every few seconds.
                 let meta_changed = last_key.as_ref().map(|k| k != &key).unwrap_or(true);
-                let position_due = state.is_playing
-                    && last_position_push.elapsed() >= Duration::from_secs(3);
+                let expected_us = last_pushed_position_us as i128
+                    + if state.is_playing {
+                        last_position_push.elapsed().as_micros() as i128
+                    } else {
+                        0
+                    };
+                let drift_us = (state.position_us as i128 - expected_us).abs();
+                let position_due = drift_us > POSITION_DRIFT_US;
 
                 if meta_changed || position_due {
+                    let pushed_position_us = state.position_us as i64;
                     let msg = ServerMessage::MediaState(state);
                     if let Ok(mut w) = media_writer_clone.lock() {
                         let _ = write_line_json(&mut *w, &msg);
                     }
+                    last_pushed_position_us = pushed_position_us;
                     last_key = Some(key);
                     last_position_push = std::time::Instant::now();
                 }
@@ -724,19 +866,34 @@ fn keep_session_open(
                 }
             }
             Ok(ClientMessage::CameraStreamStarted { port, use_adb, token }) => {
-                let peer_ip = peer_ip.to_string();
-                println!("[tcp] Received CameraStreamStarted from peer: {}:{} (use_adb: {})", peer_ip, port, use_adb);
+                let peer_ip_str = peer_ip.to_string();
+                println!("[tcp] Received CameraStreamStarted from peer: {}:{} (use_adb: {})", peer_ip_str, port, use_adb);
+                let tls_rx = if use_adb {
+                    None
+                } else {
+                    if token.is_empty() {
+                        eprintln!("[tcp] Rejecting Wi-Fi CameraStreamStarted without token");
+                        continue;
+                    }
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    let state = ctx.app.state::<AppState>();
+                    *state.pending_camera_stream.lock().unwrap() = Some(crate::app::PendingCameraStream {
+                        allowed_ip: peer_ip,
+                        token: token.clone(),
+                        sender: tx,
+                    });
+                    Some(rx)
+                };
                 let _ = ctx.app.emit("camera-stream-state-changed", serde_json::json!({
                     "streaming": true,
-                    "ip": peer_ip,
+                    "ip": peer_ip_str,
                     "port": port,
                     "use_adb": use_adb,
                 }));
                 let app_c = ctx.app.clone();
-                let ip_c = peer_ip.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_c.state::<AppState>();
-                    let _ = crate::commands::camera::start_virtual_camera(app_c.clone(), state, ip_c, port, use_adb, token).await;
+                    let _ = crate::commands::camera::start_virtual_camera(app_c.clone(), state, port, use_adb, token, tls_rx).await;
                 });
             }
 
@@ -763,21 +920,36 @@ fn keep_session_open(
                 }));
             }
             Ok(ClientMessage::MicStreamStarted { port, sample_rate, channels, use_adb, token }) => {
-                let peer_ip = peer_ip.to_string();
-                println!("[tcp] Received MicStreamStarted from peer: {}:{}", peer_ip, port);
+                let peer_ip_str = peer_ip.to_string();
+                println!("[tcp] Received MicStreamStarted from peer: {}:{} (use_adb: {})", peer_ip_str, port, use_adb);
+                let tls_rx = if use_adb {
+                    None
+                } else {
+                    if token.is_empty() {
+                        eprintln!("[tcp] Rejecting Wi-Fi MicStreamStarted without token");
+                        continue;
+                    }
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    let state = ctx.app.state::<AppState>();
+                    *state.pending_mic_stream.lock().unwrap() = Some(crate::app::PendingMicStream {
+                        allowed_ip: peer_ip,
+                        token: token.clone(),
+                        sender: tx,
+                    });
+                    Some(rx)
+                };
                 let _ = ctx.app.emit("mic-stream-state-changed", serde_json::json!({
                     "streaming": true,
-                    "ip": peer_ip,
+                    "ip": peer_ip_str,
                     "port": port,
                     "sample_rate": sample_rate,
                     "channels": channels,
                     "use_adb": use_adb,
                 }));
                 let app_c = ctx.app.clone();
-                let ip_c = peer_ip.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_c.state::<AppState>();
-                    let _ = crate::commands::mic::start_virtual_mic(app_c.clone(), state, ip_c, port, sample_rate, channels, use_adb, token).await;
+                    let _ = crate::commands::mic::start_virtual_mic(app_c.clone(), state, port, sample_rate, channels, use_adb, token, tls_rx).await;
                 });
             }
             Ok(ClientMessage::MicStreamStopped) => {
@@ -811,14 +983,19 @@ fn keep_session_open(
         }
     };
 
-    let _ = ctx.app.emit("camera-stream-state-changed", serde_json::json!({
-        "streaming": false,
-    }));
-    let _ = ctx.app.emit("mic-stream-state-changed", serde_json::json!({
-        "streaming": false,
-    }));
-    let _ = ctx.app.emit("mic-audio-level", 0.0);
-    {
+    // If the phone already reconnected, the shared state below (virtual camera/mic,
+    // transfer, audio server) belongs to the new session and must not be torn down.
+    let superseded = generation
+        .map(|g| !is_current_generation(&peer_device_id, g))
+        .unwrap_or(false);
+    if !superseded {
+        let _ = ctx.app.emit("camera-stream-state-changed", serde_json::json!({
+            "streaming": false,
+        }));
+        let _ = ctx.app.emit("mic-stream-state-changed", serde_json::json!({
+            "streaming": false,
+        }));
+        let _ = ctx.app.emit("mic-audio-level", 0.0);
         let app_c = ctx.app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app_c.state::<AppState>();
@@ -832,7 +1009,7 @@ fn keep_session_open(
     media_running.store(false, std::sync::atomic::Ordering::Relaxed);
     ctx.app.unlisten(event_id);
     ctx.app.unlisten(term_event_id);
-    {
+    if !superseded {
         let app_state = ctx.app.state::<AppState>();
         let mut transfer = app_state.active_transfer.lock().unwrap();
         if let Some(ref progress) = *transfer {
@@ -844,7 +1021,7 @@ fn keep_session_open(
             }
         }
     }
-    {
+    if !superseded {
         let app_state = ctx.app.state::<AppState>();
         *app_state.audio_stream_server.lock().unwrap() = None;
     }

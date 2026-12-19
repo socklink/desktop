@@ -548,10 +548,19 @@ fn run_authenticated(
     let table_for_reader = table.clone();
     let device_id_for_reader = device_id.clone();
     std::thread::spawn(move || {
+        const MAX_TERMINAL_LINE_BYTES: u64 = 64 * 1024;
         let mut line = String::new();
         let mut writer = writer_for_actions;
-        while socket_reader.read_line(&mut line).is_ok() {
+        while (&mut socket_reader)
+            .take(MAX_TERMINAL_LINE_BYTES + 1)
+            .read_line(&mut line)
+            .is_ok()
+        {
             if line.is_empty() {
+                break;
+            }
+            if !line.ends_with('\n') && line.len() as u64 > MAX_TERMINAL_LINE_BYTES {
+                let _ = writer.shutdown(std::net::Shutdown::Both);
                 break;
             }
             // Access may have been revoked since the last message.
@@ -897,7 +906,7 @@ fn parse_sentinel(line: &str) -> Option<(String, i32, String)> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn run_xdotool(args: &[&str]) -> Result<std::process::Output, String> {
     std::process::Command::new("xdotool")
         .args(args)
@@ -909,6 +918,71 @@ fn run_xdotool(args: &[&str]) -> Result<std::process::Output, String> {
                 format!("✗ xdotool failed: {}", e)
             }
         })
+}
+
+/// Validates key chord specifications (e.g. `Return`, `ctrl+c`, `alt+F4`, `BackSpace`)
+/// so arbitrary flags or script fragments are never forwarded to input helpers.
+fn is_safe_keysym(k: &str) -> bool {
+    if k.is_empty() || k.len() > 64 || k.starts_with('-') {
+        return false;
+    }
+    k.split('+').all(|part| {
+        !part.is_empty()
+            && part.len() <= 24
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_sendkeys_token(k: &str) -> Option<String> {
+    let mapped = match k {
+        "Enter" | "Return" => "{ENTER}".to_string(),
+        "Escape" | "Esc" => "{ESC}".to_string(),
+        "Tab" => "{TAB}".to_string(),
+        "Delete" | "Del" => "{DELETE}".to_string(),
+        "Backspace" | "BackSpace" => "{BACKSPACE}".to_string(),
+        "Home" => "{HOME}".to_string(),
+        "End" => "{END}".to_string(),
+        "PageUp" | "PgUp" | "Page_Up" => "{PGUP}".to_string(),
+        "PageDown" | "PgDn" | "Page_Down" => "{PGDN}".to_string(),
+        "ArrowUp" | "Up" => "{UP}".to_string(),
+        "ArrowDown" | "Down" => "{DOWN}".to_string(),
+        "ArrowLeft" | "Left" => "{LEFT}".to_string(),
+        "ArrowRight" | "Right" => "{RIGHT}".to_string(),
+        "space" | "Space" => " ".to_string(),
+        other if other.len() == 1 && other.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            other.to_string()
+        }
+        other if other.len() <= 3
+            && other.starts_with('F')
+            && other[1..].parse::<u8>().map(|n| (1..=12).contains(&n)).unwrap_or(false) =>
+        {
+            format!("{{{other}}}")
+        }
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_virtual_keycode(k: &str) -> Option<u16> {
+    match k {
+        "Return" | "Enter" => Some(36),
+        "Tab" => Some(48),
+        "space" | "Space" => Some(49),
+        "Backspace" | "BackSpace" => Some(51),
+        "Escape" | "Esc" => Some(53),
+        "Home" => Some(115),
+        "PageUp" | "PgUp" | "Page_Up" => Some(116),
+        "Delete" | "Del" => Some(117),
+        "End" => Some(119),
+        "PageDown" | "PgDn" | "Page_Down" => Some(121),
+        "Left" | "ArrowLeft" => Some(123),
+        "Right" | "ArrowRight" => Some(124),
+        "Down" | "ArrowDown" => Some(125),
+        "Up" | "ArrowUp" => Some(126),
+        _ => None,
+    }
 }
 
 fn handle_action(
@@ -927,9 +1001,9 @@ fn handle_action(
     match action {
         "click" => {
             if let (Some(x), Some(y)) = (x, y) {
-                #[cfg(unix)]
+                #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    match run_xdotool(&["mousemove", &x.to_string(), &y.to_string(), "click", "1"]) {
+                    match run_xdotool(&["mousemove", "--", &x.to_string(), &y.to_string(), "click", "1"]) {
                         Ok(_) => format!("✓ Clicked at ({}, {})", x, y),
                         Err(err) => err,
                     }
@@ -945,8 +1019,14 @@ fn handle_action(
                 #[cfg(target_os = "windows")]
                 {
                     let _ = std::process::Command::new("powershell")
-                        .arg("-Command")
-                        .arg(format!(r#"[System.Windows.Forms.SendKeys]::SendWait('{{Click,{},{}}}')"#, x, y))
+                        .env("SOCKLINK_X", x.to_string())
+                        .env("SOCKLINK_Y", y.to_string())
+                        .args(&[
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point([int]$env:SOCKLINK_X, [int]$env:SOCKLINK_Y)",
+                        ])
                         .output();
                     format!("✓ Clicked at ({}, {})", x, y)
                 }
@@ -956,9 +1036,9 @@ fn handle_action(
         }
         "double_click" => {
             if let (Some(x), Some(y)) = (x, y) {
-                #[cfg(unix)]
+                #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    match run_xdotool(&["mousemove", &x.to_string(), &y.to_string(), "click", "--repeat", "2", "--delay", "100", "1"]) {
+                    match run_xdotool(&["mousemove", "--", &x.to_string(), &y.to_string(), "click", "--repeat", "2", "--delay", "100", "1"]) {
                         Ok(_) => format!("✓ Double-clicked at ({}, {})", x, y),
                         Err(err) => err,
                     }
@@ -981,9 +1061,9 @@ fn handle_action(
         }
         "right_click" => {
             if let (Some(x), Some(y)) = (x, y) {
-                #[cfg(unix)]
+                #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    match run_xdotool(&["mousemove", &x.to_string(), &y.to_string(), "click", "3"]) {
+                    match run_xdotool(&["mousemove", "--", &x.to_string(), &y.to_string(), "click", "3"]) {
                         Ok(_) => format!("✓ Right-clicked at ({}, {})", x, y),
                         Err(err) => err,
                     }
@@ -1006,9 +1086,9 @@ fn handle_action(
         }
         "drag" => {
             if let (Some(fx), Some(fy), Some(tx), Some(ty)) = (from_x, from_y, to_x, to_y) {
-                #[cfg(unix)]
+                #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    match run_xdotool(&["mousemove", &fx.to_string(), &fy.to_string(), "mousedown", "1", "mousemove", &tx.to_string(), &ty.to_string(), "mouseup", "1"]) {
+                    match run_xdotool(&["mousemove", "--", &fx.to_string(), &fy.to_string(), "mousedown", "1", "mousemove", "--", &tx.to_string(), &ty.to_string(), "mouseup", "1"]) {
                         Ok(_) => format!("✓ Dragged from ({}, {}) to ({}, {})", fx, fy, tx, ty),
                         Err(err) => err,
                     }
@@ -1029,9 +1109,12 @@ fn handle_action(
         }
         "type" => {
             if let Some(t) = text {
-                #[cfg(unix)]
+                if t.len() > 8192 {
+                    return "✗ Text exceeds maximum allowed length".to_string();
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    match run_xdotool(&["type", &t]) {
+                    match run_xdotool(&["type", "--clearmodifiers", "--", &t]) {
                         Ok(_) => format!("✓ Typed: {}", t),
                         Err(err) => err,
                     }
@@ -1039,16 +1122,22 @@ fn handle_action(
                 #[cfg(target_os = "macos")]
                 {
                     let _ = std::process::Command::new("osascript")
+                        .env("SOCKLINK_TEXT", &t)
                         .arg("-e")
-                        .arg(format!("tell application \"System Events\" to keystroke \"{}\"", t.replace("\"", "\\\"")))
+                        .arg("tell application \"System Events\" to keystroke (system attribute \"SOCKLINK_TEXT\")")
                         .output();
                     format!("✓ Typed: {}", t)
                 }
                 #[cfg(target_os = "windows")]
                 {
                     let _ = std::process::Command::new("powershell")
-                        .arg("-Command")
-                        .arg(format!(r#"[System.Windows.Forms.SendKeys]::SendWait('{}')"#, t))
+                        .env("SOCKLINK_TEXT", &t)
+                        .args(&[
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            "Add-Type -AssemblyName System.Windows.Forms; $escaped = [regex]::Replace($env:SOCKLINK_TEXT, '([+^%~()\\[\\]{}])', '{$1}'); [System.Windows.Forms.SendKeys]::SendWait($escaped)",
+                        ])
                         .output();
                     format!("✓ Typed: {}", t)
                 }
@@ -1058,66 +1147,60 @@ fn handle_action(
         }
         "key" => {
             if let Some(k) = key {
-                #[cfg(unix)]
+                if !is_safe_keysym(&k) {
+                    return "✗ Unsupported or invalid key specification".to_string();
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    match run_xdotool(&["key", &k]) {
+                    match run_xdotool(&["key", "--clearmodifiers", "--", &k]) {
                         Ok(_) => format!("✓ Pressed key: {}", k),
                         Err(err) => err,
                     }
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let key_mapping = match k.as_str() {
-                        "Return" => "return",
-                        "Tab" => "tab",
-                        "Escape" => "escape",
-                        "Delete" => "delete",
-                        "Backspace" => "backspace",
-                        _ => &k,
-                    };
-                    let _ = std::process::Command::new("osascript")
-                        .arg("-e")
-                        .arg(format!("tell application \"System Events\" to key code {}", key_mapping))
-                        .output();
-                    format!("✓ Pressed key: {}", k)
+                    if let Some(code) = macos_virtual_keycode(&k) {
+                        let _ = std::process::Command::new("osascript")
+                            .arg("-e")
+                            .arg(format!("tell application \"System Events\" to key code {}", code))
+                            .output();
+                        format!("✓ Pressed key: {}", k)
+                    } else if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        let _ = std::process::Command::new("osascript")
+                            .env("SOCKLINK_KEY", &k)
+                            .arg("-e")
+                            .arg("tell application \"System Events\" to keystroke (system attribute \"SOCKLINK_KEY\")")
+                            .output();
+                        format!("✓ Pressed key: {}", k)
+                    } else {
+                        "✗ Unsupported key name on macOS".to_string()
+                    }
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    let key_mapping = match k.as_str() {
-                        "Enter" | "Return" => "ENTER".to_string(),
-                        "Escape" | "Esc" => "ESC".to_string(),
-                        "Tab" => "TAB".to_string(),
-                        "Delete" | "Del" => "DELETE".to_string(),
-                        "Backspace" => "BACKSPACE".to_string(),
-                        "Home" => "HOME".to_string(),
-                        "End" => "END".to_string(),
-                        "PageUp" | "PgUp" => "PGUP".to_string(),
-                        "PageDown" | "PgDn" => "PGDN".to_string(),
-                        "ArrowUp" | "Up" => "UP".to_string(),
-                        "ArrowDown" | "Down" => "DOWN".to_string(),
-                        "ArrowLeft" | "Left" => "LEFT".to_string(),
-                        "ArrowRight" | "Right" => "RIGHT".to_string(),
-                        _ => k.clone(),
-                    };
-                    let send_str = if key_mapping.len() == 1 {
-                        format!(r#"[System.Windows.Forms.SendKeys]::SendWait('{}')"#, key_mapping)
+                    if let Some(token) = windows_sendkeys_token(&k) {
+                        let _ = std::process::Command::new("powershell")
+                            .env("SOCKLINK_KEY", &token)
+                            .args(&[
+                                "-NoProfile",
+                                "-NonInteractive",
+                                "-Command",
+                                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait($env:SOCKLINK_KEY)",
+                            ])
+                            .output();
+                        format!("✓ Pressed key: {}", k)
                     } else {
-                        format!(r#"[System.Windows.Forms.SendKeys]::SendWait('{{{}}}')"#, key_mapping)
-                    };
-                    let _ = std::process::Command::new("powershell")
-                        .arg("-Command")
-                        .arg(send_str)
-                        .output();
-                    format!("✓ Pressed key: {}", k)
+                        "✗ Unsupported key name on Windows".to_string()
+                    }
                 }
             } else {
                 "✗ Key action requires key name".to_string()
             }
         }
         "scroll" => {
-            let dir = direction.as_deref().unwrap_or("down");
-            let amt = amount.unwrap_or(3);
-            #[cfg(unix)]
+            let dir = if direction.as_deref() == Some("up") { "up" } else { "down" };
+            let amt = amount.unwrap_or(3).clamp(1, 100);
+            #[cfg(all(unix, not(target_os = "macos")))]
             {
                 let button = if dir == "up" { "4" } else { "5" };
                 match run_xdotool(&["click", "--repeat", &amt.to_string(), button]) {
@@ -1150,18 +1233,19 @@ fn handle_action(
                 let mut captured = false;
                 let mut error_msg = String::new();
 
-                // 1. Try flameshot (extremely reliable on modern Wayland/X11 desktops)
-                let flameshot_res = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("timeout 5 flameshot full -r > '{}'", output_path))
+                // 1. Try flameshot directly (without invoking `sh -c`)
+                let flameshot_res = std::process::Command::new("timeout")
+                    .args(&["5", "flameshot", "full", "-r"])
                     .output();
 
-                let is_valid_file = std::path::Path::new(output_path).exists()
-                    && std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0) > 0;
+                if let Ok(ref out) = flameshot_res {
+                    if out.status.success() && !out.stdout.is_empty() {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&out.stdout);
+                        return format!("✓ Screenshot:{}", b64);
+                    }
+                }
 
-                if flameshot_res.is_ok() && is_valid_file {
-                    captured = true;
-                } else {
+                {
                     if let Err(ref e) = flameshot_res {
                         error_msg.push_str(&format!("flameshot failed: {}; ", e));
                     }
@@ -1275,8 +1359,13 @@ fn handle_action(
                 let output_path_owned = scratch.file("screenshot.png");
                 let output_path: &str = &output_path_owned;
                 let result = std::process::Command::new("powershell")
-                    .arg("-Command")
-                    .arg(format!("[Windows.Graphics.Capture.ScreenCapture]::CaptureDisplay() | Export-Clixml -Path '{}'", output_path))
+                    .env("SOCKLINK_OUT", output_path)
+                    .args(&[
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "[Windows.Graphics.Capture.ScreenCapture]::CaptureDisplay() | Export-Clixml -LiteralPath $env:SOCKLINK_OUT",
+                    ])
                     .output();
                 match result {
                     Ok(_) => {
@@ -1293,7 +1382,7 @@ fn handle_action(
             }
         }
         "get_windows" => {
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             {
                 let output = std::process::Command::new("wmctrl")
                     .arg("-l")
@@ -1339,7 +1428,7 @@ fn handle_action(
         }
         "get_info" => {
             let mut info = String::new();
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             {
                 // OS info
                 if let Ok(out) = std::process::Command::new("uname").arg("-a").output() {
@@ -1450,5 +1539,30 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn keysym_whitelist_blocks_injection_and_flags() {
+        assert!(is_safe_keysym("Return"));
+        assert!(is_safe_keysym("ctrl+c"));
+        assert!(is_safe_keysym("alt+F4"));
+        assert!(is_safe_keysym("Page_Up"));
+        assert!(!is_safe_keysym(""));
+        assert!(!is_safe_keysym("--window"));
+        assert!(!is_safe_keysym("-k"));
+        assert!(!is_safe_keysym("'); Start-Process calc; ('"));
+        assert!(!is_safe_keysym("36\" & do shell script \"id"));
+        assert!(!is_safe_keysym("ctrl++c"));
+    }
+
+    #[test]
+    fn windows_and_macos_key_mappings_reject_arbitrary_strings() {
+        assert_eq!(windows_sendkeys_token("Enter").as_deref(), Some("{ENTER}"));
+        assert_eq!(windows_sendkeys_token("F5").as_deref(), Some("{F5}"));
+        assert_eq!(windows_sendkeys_token("a").as_deref(), Some("a"));
+        assert!(windows_sendkeys_token("F13").is_none());
+        assert!(windows_sendkeys_token("'); calc; ('").is_none());
+        assert_eq!(macos_virtual_keycode("Return"), Some(36));
+        assert!(macos_virtual_keycode("0; do shell script").is_none());
     }
 }

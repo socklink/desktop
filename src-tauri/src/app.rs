@@ -32,6 +32,18 @@ pub struct TransferProgress {
     pub status: String,
 }
 
+pub struct PendingCameraStream {
+    pub allowed_ip: std::net::IpAddr,
+    pub token: String,
+    pub sender: tokio::sync::mpsc::Sender<std::net::TcpStream>,
+}
+
+pub struct PendingMicStream {
+    pub allowed_ip: std::net::IpAddr,
+    pub token: String,
+    pub sender: std::sync::mpsc::SyncSender<std::net::TcpStream>,
+}
+
 pub struct AppState {
     pub trusted_peers: Arc<Mutex<TrustedPeers>>,
     pub pairing: Arc<PairingManager>,
@@ -53,7 +65,10 @@ pub struct AppState {
     pub audio_stream_server: Arc<Mutex<Option<crate::system::audio::AudioStreamServer>>>,
     pub virtual_camera_running: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     pub latest_camera_frame: Arc<Mutex<Option<Vec<u8>>>>,
+    pub camera_preview_url: Arc<Mutex<Option<String>>>,
+    pub pending_camera_stream: Arc<Mutex<Option<PendingCameraStream>>>,
     pub virtual_mic_running: Arc<Mutex<Option<crate::system::virtual_mic::VirtualMicrophone>>>,
+    pub pending_mic_stream: Arc<Mutex<Option<PendingMicStream>>>,
 }
 
 impl AppState {
@@ -78,6 +93,7 @@ fn start_background_services(app: &tauri::AppHandle, state: &AppState) -> Result
         device_id.clone(),
         name.clone(),
         state.broadcasting.clone(),
+        state.active_connections.clone(),
     );
     network::tcp::start_server(
         DEFAULT_TCP_PORT,
@@ -136,6 +152,7 @@ fn populate_tray_menu(app: &AppHandle, menu: &Menu<tauri::Wry>) -> tauri::Result
                 "Decoding" => format!("Decoding file: {}…", progress.filename),
                 "Verifying" => format!("Verifying file: {}…", progress.filename),
                 "Saving" => format!("Saving file: {}…", progress.filename),
+                "Sending" => format!("Sending file: {}…", progress.filename),
                 _ => format!("Receiving file: {}…", progress.filename),
             };
             let receiving_i = MenuItem::with_id(
@@ -602,7 +619,10 @@ pub fn run() {
                 audio_stream_server: Arc::new(Mutex::new(None)),
                 virtual_camera_running: Arc::new(Mutex::new(None)),
                 latest_camera_frame: Arc::new(Mutex::new(None)),
+                camera_preview_url: Arc::new(Mutex::new(None)),
+                pending_camera_stream: Arc::new(Mutex::new(None)),
                 virtual_mic_running: Arc::new(Mutex::new(None)),
+                pending_mic_stream: Arc::new(Mutex::new(None)),
             };
             start_background_services(app.handle(), &state).map_err(setup_error)?;
             let last_clipboard_clone = state.last_clipboard.clone();
@@ -844,6 +864,7 @@ pub fn run() {
             commands::device::auto_install_system_dep,
             commands::updater::relaunch_app,
             commands::camera::get_camera_stream_state,
+            commands::camera::get_camera_preview_url,
             commands::camera::toggle_camera_stream,
             commands::camera::update_camera_config,
             commands::camera::request_camera_config,

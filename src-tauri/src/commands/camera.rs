@@ -134,14 +134,103 @@ fn find_adb_path() -> String {
     adb_name.to_string()
 }
 
+/// Maximum buffered MJPEG bytes per frame before rejecting the stream (prevents OOM DoS).
+const MAX_MJPEG_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum allowed camera frame width/height in pixels.
+const MAX_CAMERA_DIM: usize = 4096;
+
+#[tauri::command]
+pub async fn get_camera_preview_url(
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    Ok(state.camera_preview_url.lock().unwrap().clone())
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Validates an HTTP GET request head against the per-session preview token and
+/// rejects cross-origin browser requests carrying an untrusted `Origin` header.
+fn verify_preview_http_head(head: &str, expected_token: &str) -> bool {
+    let mut lines = head.lines();
+    let Some(request_line) = lines.next() else {
+        return false;
+    };
+    let Some(raw_target) = request_line
+        .strip_prefix("GET /")
+        .and_then(|rest| rest.split(' ').next())
+    else {
+        return false;
+    };
+    let token_part = raw_target.split('?').next().unwrap_or("");
+    if !ct_eq_bytes(token_part.as_bytes(), expected_token.as_bytes()) {
+        return false;
+    }
+
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("origin") {
+                let origin = val.trim();
+                let allowed = matches!(
+                    origin,
+                    "tauri://localhost"
+                        | "http://tauri.localhost"
+                        | "https://tauri.localhost"
+                        | "http://localhost:1420"
+                );
+                if !allowed {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn authorize_preview_socket(
+    socket: &mut tokio::net::TcpStream,
+    expected_token: &str,
+) -> bool {
+    let mut buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    let read_head = async {
+        while buf.len() < 2048 && !buf.ends_with(b"\r\n\r\n") {
+            match socket.read(&mut byte).await {
+                Ok(1) => buf.push(byte[0]),
+                _ => return false,
+            }
+        }
+        buf.ends_with(b"\r\n\r\n")
+    };
+
+    let head_ok = matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), read_head).await,
+        Ok(true)
+    );
+    if !head_ok {
+        return false;
+    }
+
+    let head = String::from_utf8_lossy(&buf);
+    if verify_preview_http_head(&head, expected_token) {
+        true
+    } else {
+        let _ = socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        false
+    }
+}
+
 /// Called from the network session (not exposed to the webview).
 pub async fn start_virtual_camera(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    ip: String,
     port: u16,
     use_adb: bool,
     token: String,
+    mut tls_stream_rx: Option<tokio::sync::mpsc::Receiver<std::net::TcpStream>>,
 ) -> Result<(), String> {
     let mut running_guard = state.virtual_camera_running.lock().unwrap();
     if running_guard.is_some() {
@@ -170,33 +259,95 @@ pub async fn start_virtual_camera(
         }
     }
 
+    // Start ephemeral authenticated loopback preview server (127.0.0.1:0/<preview_token>)
+    let std_preview_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| {
+        *state.pending_camera_stream.lock().unwrap() = None;
+        format!("Failed to bind local preview server: {e}")
+    })?;
+    std_preview_listener.set_nonblocking(true).map_err(|e| {
+        *state.pending_camera_stream.lock().unwrap() = None;
+        format!("Failed to configure local preview server: {e}")
+    })?;
+    let preview_port = std_preview_listener
+        .local_addr()
+        .map_err(|e| {
+            *state.pending_camera_stream.lock().unwrap() = None;
+            format!("Failed to read local preview port: {e}")
+        })?
+        .port();
+    let preview_listener =
+        tokio::net::TcpListener::from_std(std_preview_listener).map_err(|e| {
+            *state.pending_camera_stream.lock().unwrap() = None;
+            format!("Failed to register local preview server: {e}")
+        })?;
+    let preview_token: String = {
+        use rand::RngExt as _;
+        rand::rng()
+            .sample_iter(&rand::distr::Alphanumeric)
+            .take(43)
+            .map(char::from)
+            .collect()
+    };
+    let preview_url = format!("http://127.0.0.1:{preview_port}/{preview_token}");
+    *state.camera_preview_url.lock().unwrap() = Some(preview_url.clone());
+    let _ = app.emit(
+        "camera-preview-url-changed",
+        serde_json::json!({ "preview_url": preview_url }),
+    );
+
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     *running_guard = Some(cancel_tx);
+    drop(running_guard);
 
+    let (preview_stop_tx, mut preview_stop_rx) = tokio::sync::watch::channel(false);
     let (preview_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(2);
     let preview_tx_server = preview_tx.clone();
+    let preview_token_server = preview_token.clone();
 
-    // Start local preview relay server on 127.0.0.1:40001
     tokio::spawn(async move {
-        if let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:40001").await {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut rx = preview_tx_server.subscribe();
-                tokio::spawn(async move {
-                    use tokio::io::AsyncWriteExt;
-                    let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n";
-                    if socket.write_all(header.as_bytes()).await.is_err() {
-                        return;
+        loop {
+            tokio::select! {
+                _ = preview_stop_rx.changed() => {
+                    if *preview_stop_rx.borrow() {
+                        break;
                     }
-                    let boundary_prefix = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ";
-                    let crlf2 = b"\r\n\r\n";
-                    while let Ok(jpeg) = rx.recv().await {
-                        if socket.write_all(boundary_prefix).await.is_err() { break; }
-                        if socket.write_all(jpeg.len().to_string().as_bytes()).await.is_err() { break; }
-                        if socket.write_all(crlf2).await.is_err() { break; }
-                        if socket.write_all(&jpeg).await.is_err() { break; }
-                        if socket.write_all(b"\r\n").await.is_err() { break; }
-                    }
-                });
+                }
+                accept_res = preview_listener.accept() => {
+                    let Ok((mut socket, _)) = accept_res else {
+                        break;
+                    };
+                    let mut rx = preview_tx_server.subscribe();
+                    let expected = preview_token_server.clone();
+                    let mut client_stop_rx = preview_stop_rx.clone();
+                    tokio::spawn(async move {
+                        if !authorize_preview_socket(&mut socket, &expected).await {
+                            return;
+                        }
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache, no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+                        if socket.write_all(header.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let boundary_prefix = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ";
+                        let crlf2 = b"\r\n\r\n";
+                        loop {
+                            tokio::select! {
+                                _ = client_stop_rx.changed() => {
+                                    if *client_stop_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                frame_res = rx.recv() => {
+                                    let Ok(jpeg) = frame_res else { break; };
+                                    if socket.write_all(boundary_prefix).await.is_err() { break; }
+                                    if socket.write_all(jpeg.len().to_string().as_bytes()).await.is_err() { break; }
+                                    if socket.write_all(crlf2).await.is_err() { break; }
+                                    if socket.write_all(&jpeg).await.is_err() { break; }
+                                    if socket.write_all(b"\r\n").await.is_err() { break; }
+                                }
+                            }
+                        }
+                    });
+                }
             }
         }
     });
@@ -206,6 +357,19 @@ pub async fn start_virtual_camera(
     let latest_frame = state.latest_camera_frame.clone();
     tokio::spawn(async move {
         println!("[camera] Starting virtual camera background thread...");
+
+        let cleanup_on_driver_err = |app_handle: &tauri::AppHandle| {
+            let state = app_handle.state::<AppState>();
+            *state.pending_camera_stream.lock().unwrap() = None;
+            *state.camera_preview_url.lock().unwrap() = None;
+            let mut active_streams = state.active_streams.lock().unwrap();
+            for stream in active_streams.values_mut() {
+                let message = crate::network::protocol::ServerMessage::StopCameraStream;
+                let _ = crate::network::protocol::write_line_json(stream, &message);
+            }
+            let mut guard = state.virtual_camera_running.lock().unwrap();
+            *guard = None;
+        };
 
         #[cfg(target_os = "linux")]
         {
@@ -225,15 +389,8 @@ pub async fn start_virtual_camera(
                         "error": format!("Driver initialization failed: {e}"),
                     }),
                 );
-                
-                let state = app_handle.state::<AppState>();
-                let mut active_streams = state.active_streams.lock().unwrap();
-                for stream in active_streams.values_mut() {
-                    let message = crate::network::protocol::ServerMessage::StopCameraStream;
-                    let _ = crate::network::protocol::write_line_json(stream, &message);
-                }
-                let mut guard = state.virtual_camera_running.lock().unwrap();
-                *guard = None;
+                let _ = preview_stop_tx.send(true);
+                cleanup_on_driver_err(&app_handle);
                 return;
             }
         }
@@ -256,27 +413,16 @@ pub async fn start_virtual_camera(
                         "error": format!("Driver initialization failed: {e}"),
                     }),
                 );
-                
-                let state = app_handle.state::<AppState>();
-                let mut active_streams = state.active_streams.lock().unwrap();
-                for stream in active_streams.values_mut() {
-                    let message = crate::network::protocol::ServerMessage::StopCameraStream;
-                    let _ = crate::network::protocol::write_line_json(stream, &message);
-                }
-                let mut guard = state.virtual_camera_running.lock().unwrap();
-                *guard = None;
+                let _ = preview_stop_tx.send(true);
+                cleanup_on_driver_err(&app_handle);
                 return;
             }
         }
 
-        let target_ip = if use_adb { "127.0.0.1".to_string() } else { ip };
-        let target_port = if use_adb { 40000 } else { port };
-
         let mut retry_count = 0;
-        let max_retries = 5;
+        let max_retries = if use_adb { 5 } else { 3 };
 
         loop {
-            // Check if cancelled before starting loop iteration
             let is_cancelled = match cancel_rx.try_recv() {
                 Ok(_) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => true,
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
@@ -287,16 +433,25 @@ pub async fn start_virtual_camera(
             }
 
             println!("[camera] Connecting to camera stream (attempt {}/{})...", retry_count + 1, max_retries);
-            
-            match run_virtual_camera_loop(app_handle.clone(), target_ip.clone(), target_port, token.clone(), latest_frame.clone(), preview_tx.clone(), &mut cancel_rx).await {
+
+            match run_virtual_camera_loop(
+                app_handle.clone(),
+                use_adb,
+                token.clone(),
+                tls_stream_rx.as_mut(),
+                latest_frame.clone(),
+                preview_tx.clone(),
+                &mut cancel_rx,
+            )
+            .await
+            {
                 Ok(_) => {
                     println!("[camera] Virtual camera stream closed.");
                     break;
                 }
                 Err(e) => {
                     eprintln!("[camera] Virtual camera loop error: {e}");
-                    
-                    // Check if cancelled during the loop
+
                     let is_cancelled_during = match cancel_rx.try_recv() {
                         Ok(_) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => true,
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
@@ -331,7 +486,18 @@ pub async fn start_virtual_camera(
             }
         }
         println!("[camera] Virtual camera background thread stopped.");
-        
+
+        let _ = preview_stop_tx.send(true);
+        {
+            let state = app_handle.state::<AppState>();
+            *state.pending_camera_stream.lock().unwrap() = None;
+            *state.camera_preview_url.lock().unwrap() = None;
+        }
+        let _ = app_handle.emit(
+            "camera-preview-url-changed",
+            serde_json::json!({ "preview_url": null }),
+        );
+
         let mut guard = virtual_camera_running.lock().unwrap();
         *guard = None;
         drop(guard);
@@ -359,6 +525,8 @@ pub async fn start_virtual_camera(
 
 #[tauri::command]
 pub async fn stop_virtual_camera(state: State<'_, AppState>) -> Result<(), String> {
+    *state.pending_camera_stream.lock().unwrap() = None;
+    *state.camera_preview_url.lock().unwrap() = None;
     let mut running_guard = state.virtual_camera_running.lock().unwrap();
     if let Some(cancel_tx) = running_guard.take() {
         let _ = cancel_tx.send(());
@@ -368,30 +536,55 @@ pub async fn stop_virtual_camera(state: State<'_, AppState>) -> Result<(), Strin
 
 async fn run_virtual_camera_loop(
     app: tauri::AppHandle,
-    ip: String,
-    port: u16,
+    use_adb: bool,
     token: String,
+    tls_stream_rx: Option<&mut tokio::sync::mpsc::Receiver<std::net::TcpStream>>,
     latest_frame: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     preview_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
     cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
-    let url = format!("{}:{}", ip, port);
-    
-    let stream_future = tokio::net::TcpStream::connect(&url);
-    let mut stream = tokio::time::timeout(std::time::Duration::from_secs(5), stream_future)
-        .await
-        .map_err(|_| format!("Connection timeout to MJPEG server at {url}"))?
-        .map_err(|e| format!("Failed to connect to MJPEG server at {url}: {e}"))?;
+    let stream = if use_adb {
+        let url = "127.0.0.1:40000";
+        let stream_future = tokio::net::TcpStream::connect(url);
+        let mut s = tokio::time::timeout(std::time::Duration::from_secs(5), stream_future)
+            .await
+            .map_err(|_| format!("Connection timeout to ADB MJPEG server at {url}"))?
+            .map_err(|e| format!("Failed to connect to ADB MJPEG server at {url}: {e}"))?;
 
-    let request = format!(
-        "GET /{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        token, url
-    );
-    let write_future = stream.write_all(request.as_bytes());
-    tokio::time::timeout(std::time::Duration::from_secs(5), write_future)
-        .await
-        .map_err(|_| "Timeout sending HTTP GET request".to_string())?
-        .map_err(|e| format!("Failed to send HTTP GET: {e}"))?;
+        let request = format!(
+            "GET /{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            token, url
+        );
+        let write_future = s.write_all(request.as_bytes());
+        tokio::time::timeout(std::time::Duration::from_secs(5), write_future)
+            .await
+            .map_err(|_| "Timeout sending HTTP GET request".to_string())?
+            .map_err(|e| format!("Failed to send HTTP GET: {e}"))?;
+        s
+    } else {
+        let rx = tls_stream_rx.ok_or_else(|| "Missing TLS camera stream receiver".to_string())?;
+        let std_stream = tokio::select! {
+            _ = &mut *cancel_rx => {
+                return Ok(());
+            }
+            recv_res = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()) => {
+                recv_res
+                    .map_err(|_| "Timed out waiting for encrypted camera stream from phone".to_string())?
+                    .ok_or_else(|| "Encrypted camera channel closed".to_string())?
+            }
+        };
+        std_stream
+            .set_nonblocking(true)
+            .map_err(|e| format!("Failed to configure nonblocking camera stream: {e}"))?;
+        let mut s = tokio::net::TcpStream::from_std(std_stream)
+            .map_err(|e| format!("Failed to wrap camera stream: {e}"))?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), s.write_all(b"OK\n"))
+            .await
+            .map_err(|_| "Timeout acknowledging encrypted camera stream".to_string())?
+            .map_err(|e| format!("Failed to acknowledge encrypted camera stream: {e}"))?;
+        let _ = s.flush().await;
+        s
+    };
 
     let mut reader = tokio::io::BufReader::with_capacity(65536, stream);
     let mut buffer = Vec::with_capacity(131072);
@@ -416,7 +609,11 @@ async fn run_virtual_camera_loop(
         let mut rgb_buffer: Vec<u8> = Vec::new();
 
         while let Some(jpeg_bytes) = frame_rx.blocking_recv() {
-            let mut decoder = zune_jpeg::JpegDecoder::new(&jpeg_bytes);
+            let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+                .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGB)
+                .set_max_width(MAX_CAMERA_DIM)
+                .set_max_height(MAX_CAMERA_DIM);
+            let mut decoder = zune_jpeg::JpegDecoder::new_with_options(&jpeg_bytes, options);
             if decoder.decode_headers().is_err() {
                 continue;
             }
@@ -424,15 +621,25 @@ async fn run_virtual_camera_loop(
                 Some(i) => i,
                 None => continue,
             };
-            let w = info.width as usize;
-            let h = info.height as usize;
-            let req_size = decoder.output_buffer_size().unwrap_or(w * h * 3);
+            let src_w = info.width as usize;
+            let src_h = info.height as usize;
+            if src_w < 2 || src_h < 2 || src_w > MAX_CAMERA_DIM || src_h > MAX_CAMERA_DIM {
+                continue;
+            }
+            let req_size = match src_w.checked_mul(src_h).and_then(|px| px.checked_mul(3)) {
+                Some(sz) => decoder.output_buffer_size().unwrap_or(sz).max(sz),
+                None => continue,
+            };
             if rgb_buffer.len() < req_size {
                 rgb_buffer.resize(req_size, 0);
             }
             if decoder.decode_into(&mut rgb_buffer).is_err() {
                 continue;
             }
+            // Subsampled YUYV / NV12 formats require even width and height.
+            let w = src_w & !1;
+            let h = src_h & !1;
+            let src_stride = src_w * 3;
 
             let new_dim = (w as u32, h as u32);
             if current_dim != Some(new_dim) {
@@ -494,7 +701,7 @@ async fn run_virtual_camera_loop(
             #[cfg(target_os = "linux")]
             {
                 if let Some(ref mut c) = linux_cam {
-                    let yuyv = yuyv_converter.convert(&rgb_buffer, w, h);
+                    let yuyv = yuyv_converter.convert_strided(&rgb_buffer, src_stride, w, h);
                     let _ = c.send(yuyv);
                 }
             }
@@ -502,7 +709,7 @@ async fn run_virtual_camera_loop(
             #[cfg(target_os = "windows")]
             {
                 if let Some(ref mut c) = win_cam {
-                    let nv12 = nv12_converter.convert(&rgb_buffer, w, h);
+                    let nv12 = nv12_converter.convert_strided(&rgb_buffer, src_stride, w, h);
                     let _ = c.send(nv12);
                 }
             }
@@ -532,6 +739,10 @@ async fn run_virtual_camera_loop(
                     result = Err("Camera stream ended by peer".into());
                     break;
                 }
+                if buffer.len().saturating_add(bytes_read) > MAX_MJPEG_BUFFER_BYTES {
+                    result = Err("Camera frame exceeded maximum allowed size".into());
+                    break;
+                }
                 buffer.extend_from_slice(&chunk[..bytes_read]);
 
                 while let Some(start_idx) = find_subsequence(&buffer, &[0xFF, 0xD8]) {
@@ -553,7 +764,6 @@ async fn run_virtual_camera_loop(
                         let _ = preview_tx.send(jpeg_bytes.clone());
 
                         // Try sending to the background decode/virtualcam worker
-                        // If worker is busy decoding the previous frame, drop this one to prevent TCP stall and lag
                         let _ = frame_tx.try_send(jpeg_bytes);
 
                         buffer.drain(0..actual_end_idx);
@@ -569,7 +779,6 @@ async fn run_virtual_camera_loop(
         }
     }
 
-    // Drop sender to signal worker thread to terminate
     drop(frame_tx);
     let _ = worker_handle.await;
 
@@ -584,12 +793,16 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
+#[allow(dead_code)]
 pub struct FastRgbToNv12 {
     buffer: Vec<u8>,
 }
 
+#[allow(dead_code)]
 impl FastRgbToNv12 {
     pub fn new(w: usize, h: usize) -> Self {
+        let w = w & !1;
+        let h = h & !1;
         let y_size = w * h;
         let uv_size = y_size / 2;
         Self {
@@ -598,27 +811,35 @@ impl FastRgbToNv12 {
     }
 
     #[inline]
-    pub fn convert(&mut self, rgb: &[u8], w: usize, h: usize) -> &[u8] {
+    pub fn convert_strided(&mut self, rgb: &[u8], src_stride: usize, w: usize, h: usize) -> &[u8] {
+        let w = w & !1;
+        let h = h & !1;
         let y_size = w * h;
         let total_size = y_size + (y_size / 2);
         if self.buffer.len() != total_size {
             self.buffer.resize(total_size, 0);
         }
+        if w == 0 || h == 0 || src_stride < w * 3 {
+            return &self.buffer;
+        }
 
         let (y_plane, uv_plane) = self.buffer.split_at_mut(y_size);
-
         let row_pair_size = w * 2;
-        let rgb_pair_size = row_pair_size * 3;
 
-        for (pair_idx, (y_2rows, uv_row)) in y_plane.chunks_exact_mut(row_pair_size).zip(uv_plane.chunks_exact_mut(w)).enumerate() {
-            let rgb_offset = pair_idx * rgb_pair_size;
-            if rgb_offset + rgb_pair_size > rgb.len() {
+        for (pair_idx, (y_2rows, uv_row)) in y_plane
+            .chunks_exact_mut(row_pair_size)
+            .zip(uv_plane.chunks_exact_mut(w))
+            .enumerate()
+        {
+            let row0_offset = pair_idx * 2 * src_stride;
+            let row1_offset = row0_offset + src_stride;
+            if row1_offset + w * 3 > rgb.len() {
                 break;
             }
 
             let (y_row0, y_row1) = y_2rows.split_at_mut(w);
-            let rgb0 = &rgb[rgb_offset..rgb_offset + w * 3];
-            let rgb1 = &rgb[rgb_offset + w * 3..rgb_offset + rgb_pair_size];
+            let rgb0 = &rgb[row0_offset..row0_offset + w * 3];
+            let rgb1 = &rgb[row1_offset..row1_offset + w * 3];
 
             for x in (0..w).step_by(2) {
                 let x3_0 = x * 3;
@@ -640,7 +861,6 @@ impl FastRgbToNv12 {
                 let g11 = rgb1[x3_1 + 1] as i32;
                 let b11 = rgb1[x3_1 + 2] as i32;
 
-                // Standard Rec.601 limited video range
                 let y00 = ((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16;
                 let y01 = ((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16;
                 let y10 = ((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16;
@@ -651,7 +871,6 @@ impl FastRgbToNv12 {
                 y_row1[x] = y10.clamp(0, 255) as u8;
                 y_row1[x + 1] = y11.clamp(0, 255) as u8;
 
-                // Average 2x2 chroma subsampling
                 let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
                 let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
                 let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
@@ -676,46 +895,62 @@ pub struct FastRgbToYuyv {
 #[allow(dead_code)]
 impl FastRgbToYuyv {
     pub fn new(w: usize, h: usize) -> Self {
+        let w = w & !1;
+        let h = h & !1;
         Self {
             buffer: vec![0u8; w * h * 2],
         }
     }
 
     #[inline]
-    pub fn convert(&mut self, rgb: &[u8], w: usize, h: usize) -> &[u8] {
+    pub fn convert_strided(&mut self, rgb: &[u8], src_stride: usize, w: usize, h: usize) -> &[u8] {
+        let w = w & !1;
+        let h = h & !1;
         let expected_len = w * h * 2;
         if self.buffer.len() != expected_len {
             self.buffer.resize(expected_len, 0);
         }
+        if w == 0 || h == 0 || src_stride < w * 3 {
+            return &self.buffer;
+        }
         let yuyv = &mut self.buffer;
 
-        for chunk_idx in 0..(w * h / 2) {
-            let rgb_idx1 = chunk_idx * 6;
-            let rgb_idx2 = rgb_idx1 + 3;
-            let yuyv_idx = chunk_idx * 4;
+        for row in 0..h {
+            let row_offset = row * src_stride;
+            if row_offset + w * 3 > rgb.len() {
+                break;
+            }
+            let rgb_row = &rgb[row_offset..row_offset + w * 3];
+            let yuyv_row = &mut yuyv[row * w * 2..(row + 1) * w * 2];
 
-            let r1 = rgb[rgb_idx1] as i32;
-            let g1 = rgb[rgb_idx1 + 1] as i32;
-            let b1 = rgb[rgb_idx1 + 2] as i32;
+            for pair in 0..(w / 2) {
+                let rgb_idx1 = pair * 6;
+                let rgb_idx2 = rgb_idx1 + 3;
+                let yuyv_idx = pair * 4;
 
-            let r2 = rgb[rgb_idx2] as i32;
-            let g2 = rgb[rgb_idx2 + 1] as i32;
-            let b2 = rgb[rgb_idx2 + 2] as i32;
+                let r1 = rgb_row[rgb_idx1] as i32;
+                let g1 = rgb_row[rgb_idx1 + 1] as i32;
+                let b1 = rgb_row[rgb_idx1 + 2] as i32;
 
-            let y0 = ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16;
-            let y1 = ((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8) + 16;
+                let r2 = rgb_row[rgb_idx2] as i32;
+                let g2 = rgb_row[rgb_idx2 + 1] as i32;
+                let b2 = rgb_row[rgb_idx2 + 2] as i32;
 
-            let r_avg = (r1 + r2) >> 1;
-            let g_avg = (g1 + g2) >> 1;
-            let b_avg = (b1 + b2) >> 1;
+                let y0 = ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16;
+                let y1 = ((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8) + 16;
 
-            let u = ((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128;
-            let v = ((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128;
+                let r_avg = (r1 + r2) >> 1;
+                let g_avg = (g1 + g2) >> 1;
+                let b_avg = (b1 + b2) >> 1;
 
-            yuyv[yuyv_idx] = y0.clamp(0, 255) as u8;
-            yuyv[yuyv_idx + 1] = u.clamp(0, 255) as u8;
-            yuyv[yuyv_idx + 2] = y1.clamp(0, 255) as u8;
-            yuyv[yuyv_idx + 3] = v.clamp(0, 255) as u8;
+                let u = ((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128;
+                let v = ((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128;
+
+                yuyv_row[yuyv_idx] = y0.clamp(0, 255) as u8;
+                yuyv_row[yuyv_idx + 1] = u.clamp(0, 255) as u8;
+                yuyv_row[yuyv_idx + 2] = y1.clamp(0, 255) as u8;
+                yuyv_row[yuyv_idx + 3] = v.clamp(0, 255) as u8;
+            }
         }
 
         &self.buffer
@@ -769,17 +1004,21 @@ fn prepare_linux_driver() -> Result<(), String> {
         }
     }
 
-    // Check permissions and fix if needed before running v4l2-ctl
+    // Grant device access strictly to the current desktop user (never world-writable 0666).
     let test_open = std::fs::OpenOptions::new().write(true).open("/dev/video9");
     if let Err(ref e) = test_open {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
-            println!("[camera] Permission denied for /dev/video9. Attempting to fix permissions using pkexec chmod...");
-            let chmod_status = create_command("pkexec")
-                .args(&["chmod", "0666", "/dev/video9"])
+            let uid = nix::unistd::Uid::current().as_raw();
+            println!("[camera] Granting /dev/video9 access to UID {uid} via pkexec...");
+            let script = format!(
+                "chmod 0660 /dev/video9 && (setfacl -m u:{uid}:rw /dev/video9 2>/dev/null || chown {uid} /dev/video9)"
+            );
+            let acl_status = create_command("pkexec")
+                .args(&["sh", "-c", &script])
                 .status()
-                .map_err(|e| format!("Failed to run pkexec chmod: {e}"))?;
-            if !chmod_status.success() {
-                return Err("Failed to set write permissions on /dev/video9".into());
+                .map_err(|e| format!("Failed to run pkexec permission grant: {e}"))?;
+            if !acl_status.success() {
+                return Err("Failed to grant user permissions on /dev/video9".into());
             }
         }
     }
@@ -841,10 +1080,18 @@ pub fn prepare_windows_driver(app: &tauri::AppHandle) -> Result<(), String> {
     use tauri::path::BaseDirectory;
     let mut dll_path = app
         .path()
-        .resolve("resources/obs-virtualcam-module64.dll", BaseDirectory::Resource)
-        .ok();
+        .resolve("obs-virtualcam-module64.dll", BaseDirectory::Resource)
+        .ok()
+        .filter(|p| p.exists())
+        .or_else(|| {
+            app.path()
+                .resolve("resources/obs-virtualcam-module64.dll", BaseDirectory::Resource)
+                .ok()
+                .filter(|p| p.exists())
+        });
 
-    if dll_path.as_ref().map(|p| !p.exists()).unwrap_or(true) {
+    #[cfg(debug_assertions)]
+    if dll_path.is_none() {
         let dev_path = std::path::PathBuf::from("src-tauri/resources/obs-virtualcam-module64.dll");
         if dev_path.exists() {
             dll_path = Some(dev_path);
@@ -859,6 +1106,15 @@ pub fn prepare_windows_driver(app: &tauri::AppHandle) -> Result<(), String> {
     let dll_path = match dll_path {
         Some(p) if p.exists() => {
             let canonical = std::fs::canonicalize(&p).unwrap_or(p);
+            #[cfg(not(debug_assertions))]
+            {
+                if let Ok(res_dir) = app.path().resource_dir() {
+                    let canon_res = std::fs::canonicalize(&res_dir).unwrap_or(res_dir);
+                    if !canonical.starts_with(&canon_res) {
+                        return Err("Refusing to register virtual camera DLL outside application resource directory.".into());
+                    }
+                }
+            }
             let path_str = canonical.to_string_lossy().to_string();
             let clean_path = path_str.trim_start_matches(r"\\?\").to_string();
             std::path::PathBuf::from(clean_path)
@@ -870,8 +1126,9 @@ pub fn prepare_windows_driver(app: &tauri::AppHandle) -> Result<(), String> {
 
     println!("[camera] Registering virtual camera driver at {:?} with elevated prompt...", dll_path);
 
+    // Single-quoted PowerShell literal prevents `$()`, backtick, or quote expansion.
     let ps_script = format!(
-        "regsvr32.exe /s \"{}\"; \
+        "& regsvr32.exe /s '{}'; \
          Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Classes\\CLSID\\{{860BB310-5D01-11d0-BD3B-00A0C911CE86}}\\Instance\\{{A3FCE0F5-3493-419F-958A-ABA1250EC20B}}' -Name 'FriendlyName' -Value 'Sync Camera' -Force -ErrorAction SilentlyContinue; \
          Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Classes\\CLSID\\{{A3FCE0F5-3493-419F-958A-ABA1250EC20B}}' -Name '(Default)' -Value 'Sync Camera' -Force -ErrorAction SilentlyContinue",
         dll_path.to_string_lossy().replace('\'', "''")
@@ -887,8 +1144,9 @@ pub fn prepare_windows_driver(app: &tauri::AppHandle) -> Result<(), String> {
     let status = create_command("powershell")
         .args(&[
             "-NoProfile",
+            "-NonInteractive",
             "-Command",
-            &format!("Start-Process powershell -ArgumentList '-NoProfile', '-EncodedCommand', '{}' -Verb RunAs -Wait", encoded_cmd),
+            &format!("Start-Process powershell -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '{}' -Verb RunAs -Wait", encoded_cmd),
         ])
         .status()
         .map_err(|e| format!("Failed to launch elevated registration: {e}"))?;
@@ -988,6 +1246,56 @@ pub async fn get_latest_frame(
         Ok(Some(STANDARD.encode(bytes)))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_auth_requires_exact_token_and_safe_origin() {
+        let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg";
+        assert!(verify_preview_http_head(
+            &format!("GET /{tok}?t=1700000 HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n"),
+            tok
+        ));
+        assert!(verify_preview_http_head(
+            &format!("GET /{tok} HTTP/1.1\r\nOrigin: tauri://localhost\r\n\r\n"),
+            tok
+        ));
+        assert!(!verify_preview_http_head(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n",
+            tok
+        ));
+        assert!(!verify_preview_http_head(
+            "GET /wrong-token HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n\r\n",
+            tok
+        ));
+        assert!(!verify_preview_http_head(
+            &format!("GET /{tok} HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n"),
+            tok
+        ));
+    }
+
+    #[test]
+    fn converters_never_panic_on_odd_dimensions_or_short_grayscale_buffers() {
+        let mut yuyv = FastRgbToYuyv::new(0, 0);
+        let mut nv12 = FastRgbToNv12::new(0, 0);
+
+        // Odd dimensions (641x481) with full RGB stride
+        let src_w = 641usize;
+        let src_h = 481usize;
+        let rgb = vec![128u8; src_w * src_h * 3];
+        let out_yuyv = yuyv.convert_strided(&rgb, src_w * 3, src_w, src_h);
+        assert_eq!(out_yuyv.len(), 640 * 480 * 2);
+        let out_nv12 = nv12.convert_strided(&rgb, src_w * 3, src_w, src_h);
+        assert_eq!(out_nv12.len(), 640 * 480 * 3 / 2);
+
+        // Short / malformed buffer (e.g. grayscale length w*h instead of w*h*3) must not panic
+        let short_buf = vec![64u8; 640 * 480];
+        let _ = yuyv.convert_strided(&short_buf, 640 * 3, 640, 480);
+        let _ = nv12.convert_strided(&short_buf, 640 * 3, 640, 480);
     }
 }
 

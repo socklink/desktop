@@ -74,6 +74,18 @@ pub enum ClientMessage {
         token: String,
     },
     MicStreamStopped,
+    /// Attach an encrypted TLS socket on the main sync port to push MJPEG camera frames.
+    CameraStreamAttach {
+        token: String,
+    },
+    /// Attach an encrypted TLS socket on the main sync port to push PCM microphone audio.
+    MicStreamAttach {
+        token: String,
+    },
+    /// Attach an encrypted TLS socket on the main sync port to pull desktop WAV audio.
+    AudioStreamAttach {
+        token: String,
+    },
     AudioStreamRequest {
         start: bool,
     },
@@ -264,5 +276,20 @@ mod tests {
         for w in writers {
             w.join().unwrap();
         }
+    }
+
+    #[test]
+    fn stream_attach_messages_parse_from_android_wire_json() {
+        let cam: ClientMessage =
+            serde_json::from_str(r#"{"type":"CameraStreamAttach","token":"tok-cam"}"#).unwrap();
+        assert!(matches!(cam, ClientMessage::CameraStreamAttach { token } if token == "tok-cam"));
+
+        let mic: ClientMessage =
+            serde_json::from_str(r#"{"type":"MicStreamAttach","token":"tok-mic"}"#).unwrap();
+        assert!(matches!(mic, ClientMessage::MicStreamAttach { token } if token == "tok-mic"));
+
+        let aud: ClientMessage =
+            serde_json::from_str(r#"{"type":"AudioStreamAttach","token":"tok-aud"}"#).unwrap();
+        assert!(matches!(aud, ClientMessage::AudioStreamAttach { token } if token == "tok-aud"));
     }
 }

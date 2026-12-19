@@ -6,21 +6,31 @@
 //! `false`.
 
 use std::net::UdpSocket;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::network::message::BroadcastMessage;
 use crate::system::get_local_ip;
 
-/// How often the discovery packet is sent.
+/// How often the discovery packet is sent while no phone is connected, so a phone that
+/// has just joined the network is found quickly.
 const BROADCAST_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How often it is sent while at least one phone has a live session. Connected phones
+/// stop listening anyway; this only keeps a further phone able to find us. Phones also
+/// reconnect on their own to the address they last used, so they rarely need it.
+const BROADCAST_INTERVAL_CONNECTED: Duration = Duration::from_secs(15);
 
 /// Spawn a background thread that keeps broadcasting this device's
 /// presence on the given UDP `port`. The advertised `tcp_port` is
 /// included in the payload so peers know where to open the sync
 /// connection.
+///
+/// While a session is active (`active_connections` is non-empty) the packet is sent
+/// less often, see [`BROADCAST_INTERVAL_CONNECTED`].
 ///
 /// When `visible` is set to `false` the loop keeps running but skips
 /// sending — so toggling back on is instant with no re-bind needed.
@@ -30,6 +40,7 @@ pub fn start_broadcast(
     device_id: String,
     name: String,
     visible: Arc<AtomicBool>,
+    active_connections: Arc<Mutex<HashSet<String>>>,
 ) {
     thread::spawn(move || {
         let socket = match UdpSocket::bind("0.0.0.0:0") {
@@ -68,7 +79,15 @@ pub fn start_broadcast(
                 }
             }
 
-            thread::sleep(BROADCAST_INTERVAL);
+            let connected = active_connections
+                .lock()
+                .map(|set| !set.is_empty())
+                .unwrap_or(false);
+            thread::sleep(if connected {
+                BROADCAST_INTERVAL_CONNECTED
+            } else {
+                BROADCAST_INTERVAL
+            });
         }
     });
 }

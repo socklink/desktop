@@ -1,4 +1,7 @@
 !macro NSIS_HOOK_POSTINSTALL
+  IfFileExists "$INSTDIR\obs-virtualcam-module64.dll" 0 +3
+    RegDLL "$INSTDIR\obs-virtualcam-module64.dll"
+    Goto +2
   RegDLL "$INSTDIR\resources\obs-virtualcam-module64.dll"
 
   ; Set registry values for 64-bit applications
@@ -18,5 +21,8 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  IfFileExists "$INSTDIR\obs-virtualcam-module64.dll" 0 +3
+    UnRegDLL "$INSTDIR\obs-virtualcam-module64.dll"
+    Goto +2
   UnRegDLL "$INSTDIR\resources\obs-virtualcam-module64.dll"
 !macroend

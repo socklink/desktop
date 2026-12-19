@@ -210,6 +210,39 @@ pub fn run_proxy(
     }
 }
 
+/// Seconds of silence before the kernel starts probing a peer.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(45);
+/// Gap between probes once probing has started.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Unanswered probes before the connection is declared dead.
+#[cfg(not(windows))]
+const KEEPALIVE_RETRIES: u32 = 3;
+
+/// Let the kernel notice a vanished phone (Wi-Fi off, out of range, device asleep).
+///
+/// Sessions have no application-level heartbeat and no read timeout: an idle session
+/// is perfectly normal, and a phone that is only listening costs the desktop nothing.
+/// With TCP keepalive a dead peer surfaces as a read error after roughly a minute,
+/// which tears the session down so the phone can reconnect cleanly, while a healthy
+/// idle connection stays up indefinitely.
+fn enable_keepalive(tcp: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(not(windows))]
+    let ka = ka.with_retries(KEEPALIVE_RETRIES);
+    let sock = socket2::SockRef::from(tcp);
+    if let Err(e) = sock.set_tcp_keepalive(&ka) {
+        eprintln!("[tls] could not enable TCP keepalive: {e}");
+    }
+    // Also give up on unacknowledged *outgoing* data after the same budget.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let budget = KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_RETRIES;
+        let _ = sock.set_tcp_user_timeout(Some(budget));
+    }
+}
+
 fn is_timeout(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -225,6 +258,7 @@ fn pump(
 ) -> Result<(), String> {
     tcp.set_nonblocking(false).map_err(|e| e.to_string())?;
     tcp.set_nodelay(true).ok();
+    enable_keepalive(&tcp);
     tcp.set_read_timeout(Some(Duration::from_millis(20)))
         .map_err(|e| e.to_string())?;
     tcp.set_write_timeout(Some(Duration::from_secs(30)))

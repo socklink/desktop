@@ -1,50 +1,20 @@
 use std::io::Write;
-use std::io::Read;
-use std::net::{IpAddr, TcpListener};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 pub struct AudioStreamServer {
     running: Arc<AtomicBool>,
     pub port: u16,
-    /// Secret that must be the request path (`GET /<token>`).
+    /// Secret presented in `ClientMessage::AudioStreamAttach` over the TLS sync port.
     pub token: String,
-    /// Only this address may connect: the phone that asked for the stream.
+    /// Only this address may attach: the phone that asked for the stream.
     pub allowed_ip: IpAddr,
 }
 
-/// Read the HTTP request head and require `GET /<token>`.
-fn authorize(socket: &mut std::net::TcpStream, token: &str) -> bool {
-    socket.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    let mut buf = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while buf.len() < 2048 && !buf.ends_with(b"\r\n\r\n") {
-        match socket.read(&mut byte) {
-            Ok(1) => buf.push(byte[0]),
-            _ => break,
-        }
-    }
-    let head = String::from_utf8_lossy(&buf);
-    let path = head
-        .lines()
-        .next()
-        .and_then(|l| l.strip_prefix("GET /"))
-        .and_then(|l| l.split(' ').next())
-        .unwrap_or("");
-    let ok = path.len() == token.len()
-        && path
-            .bytes()
-            .zip(token.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0;
-    if ok {
-        socket.set_read_timeout(None).ok();
-    } else {
-        let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    }
-    ok
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn wav_header(sample_rate: u32, channels: u16) -> [u8; 44] {
@@ -172,7 +142,7 @@ fn stream_audio_linux(mut socket: std::net::TcpStream, running: Arc<AtomicBool>)
         Ok(c) => c,
         Err(e) => {
             eprintln!("[audio] Failed to start parec: {e}");
-            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+            let _ = socket.write_all(b"ER\n");
             return;
         }
     };
@@ -181,16 +151,12 @@ fn stream_audio_linux(mut socket: std::net::TcpStream, running: Arc<AtomicBool>)
         Some(out) => out,
         None => {
             let _ = parec_child.kill();
-            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+            let _ = socket.write_all(b"ER\n");
             return;
         }
     };
 
-    let headers = "HTTP/1.1 200 OK\r\n\
-                   Content-Type: audio/wav\r\n\
-                   Connection: close\r\n\
-                   Cache-Control: no-cache\r\n\r\n";
-    if socket.write_all(headers.as_bytes()).is_err() {
+    if socket.write_all(b"OK\n").is_err() {
         let _ = parec_child.kill();
         return;
     }
@@ -225,7 +191,7 @@ fn stream_audio_windows(mut socket: std::net::TcpStream, running: Arc<AtomicBool
         Some(d) => d,
         None => {
             eprintln!("[audio] No default output device found");
-            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+            let _ = socket.write_all(b"ER\n");
             return;
         }
     };
@@ -234,7 +200,7 @@ fn stream_audio_windows(mut socket: std::net::TcpStream, running: Arc<AtomicBool
         Ok(c) => c,
         Err(e) => {
             eprintln!("[audio] Failed to get default output config: {e}");
-            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+            let _ = socket.write_all(b"ER\n");
             return;
         }
     };
@@ -294,7 +260,7 @@ fn stream_audio_windows(mut socket: std::net::TcpStream, running: Arc<AtomicBool
         }
         _ => {
             eprintln!("[audio] Unsupported sample format: {sample_format:?}");
-            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+            let _ = socket.write_all(b"ER\n");
             return;
         }
     };
@@ -303,22 +269,18 @@ fn stream_audio_windows(mut socket: std::net::TcpStream, running: Arc<AtomicBool
         Ok(s) => s,
         Err(e) => {
             eprintln!("[audio] Failed to build loopback stream: {e}");
-            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+            let _ = socket.write_all(b"ER\n");
             return;
         }
     };
 
     if let Err(e) = stream.play() {
         eprintln!("[audio] Failed to play stream: {e}");
-        let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+        let _ = socket.write_all(b"ER\n");
         return;
     }
 
-    let headers = "HTTP/1.1 200 OK\r\n\
-                   Content-Type: audio/wav\r\n\
-                   Connection: close\r\n\
-                   Cache-Control: no-cache\r\n\r\n";
-    if socket.write_all(headers.as_bytes()).is_err() {
+    if socket.write_all(b"OK\n").is_err() {
         return;
     }
 
@@ -356,11 +318,8 @@ impl AudioStreamServer {
                 .map_err(|e| format!("Default audio output config unsupported: {e}"))?;
         }
 
-        let listener = TcpListener::bind("0.0.0.0:0").map_err(|e| format!("Bind failed: {e}"))?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        listener.set_nonblocking(true).map_err(|e| format!("Set nonblocking failed: {e}"))?;
+        let port = crate::network::DEFAULT_TCP_PORT;
         let running = Arc::new(AtomicBool::new(true));
-        let running_clone = running.clone();
         let token: String = {
             use rand::RngExt as _;
             rand::rng()
@@ -369,53 +328,40 @@ impl AudioStreamServer {
                 .map(char::from)
                 .collect()
         };
-        let token_for_thread = token.clone();
 
-        thread::spawn(move || {
-            loop {
-                if !running_clone.load(Ordering::Relaxed) {
-                    break;
-                }
-                match listener.accept() {
-                    Ok((mut socket, addr)) => {
-                        if addr.ip() != allowed_ip {
-                            eprintln!("[audio] Rejected connection from {addr}");
-                            continue;
-                        }
-                        socket.set_nonblocking(false).ok();
-                        socket.set_nodelay(true).ok();
-
-                        let r_clone = running_clone.clone();
-                        let token = token_for_thread.clone();
-                        thread::spawn(move || {
-                            if !authorize(&mut socket, &token) {
-                                eprintln!("[audio] Rejected unauthenticated request from {addr}");
-                                return;
-                            }
-                            println!("[audio] Client connected from {addr}");
-                            #[cfg(not(target_os = "windows"))]
-                            stream_audio_linux(socket, r_clone);
-
-                            #[cfg(target_os = "windows")]
-                            stream_audio_windows(socket, r_clone);
-
-                            println!("[audio] Stream ended");
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(e) => {
-                        eprintln!("[audio] Accept failed: {e}");
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }
-        });
-
-        println!("[audio] AudioStreamServer started on port {port}");
+        println!("[audio] AudioStreamServer grant ready over TLS port {port}");
         Ok(Self { running, port, token, allowed_ip })
     }
+
+    /// Verify a TLS-attached peer's IP and token in constant time, returning the
+    /// active running flag if authorized.
+    pub fn authorize_attach(&self, remote_ip: IpAddr, presented_token: &str) -> Option<Arc<AtomicBool>> {
+        if !self.running.load(Ordering::Relaxed) {
+            return None;
+        }
+        if remote_ip != self.allowed_ip {
+            return None;
+        }
+        if !ct_eq(presented_token.as_bytes(), self.token.as_bytes()) {
+            return None;
+        }
+        Some(self.running.clone())
+    }
+}
+
+/// Stream WAV audio over an already-authenticated TLS-proxied loopback socket.
+pub fn serve_attached_stream(socket: std::net::TcpStream, running: Arc<AtomicBool>) {
+    socket.set_nonblocking(false).ok();
+    socket.set_nodelay(true).ok();
+    socket.set_write_timeout(Some(Duration::from_secs(10))).ok();
+
+    #[cfg(not(target_os = "windows"))]
+    stream_audio_linux(socket, running);
+
+    #[cfg(target_os = "windows")]
+    stream_audio_windows(socket, running);
+
+    println!("[audio] TLS audio stream ended");
 }
 
 impl Drop for AudioStreamServer {

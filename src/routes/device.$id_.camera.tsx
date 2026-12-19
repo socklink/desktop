@@ -31,8 +31,7 @@ function DeviceCameraRoute() {
 
   const [missingDependency, setMissingDependency] = useState<MissingDependency | null>(null)
   const [cameraStreaming, setCameraStreaming] = useState(false)
-  const [cameraIp, setCameraIp] = useState('')
-  const [cameraPort, setCameraPort] = useState(0)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [cameraError, setCameraError] = useState<string | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [frameSrc, setFrameSrc] = useState<string | null>(null)
@@ -57,6 +56,7 @@ function DeviceCameraRoute() {
   useEffect(() => {
     invoke('request_camera_config', { deviceId: id }).catch(() => {})
     invoke<boolean>('get_camera_stream_state').then((active) => setCameraStreaming(active)).catch(() => {})
+    invoke<string | null>('get_camera_preview_url').then((url) => setPreviewUrl(url)).catch(() => {})
 
     // Listen for camera stream changes
     const unlistenCamera = listen<{ streaming: boolean; ip?: string; port?: number; use_adb?: boolean }>(
@@ -64,21 +64,27 @@ function DeviceCameraRoute() {
       (event) => {
         const payload = event.payload
         setCameraStreaming(payload.streaming)
-        if (payload.streaming && payload.ip && payload.port) {
-          const useAdb = payload.use_adb ?? false
-          setCameraIp(useAdb ? '127.0.0.1' : payload.ip)
-          setCameraPort(useAdb ? 40000 : payload.port)
+        if (payload.streaming) {
+          invoke<string | null>('get_camera_preview_url').then((url) => {
+            if (url) setPreviewUrl(url)
+          }).catch(() => {})
           setCameraError(null)
           setPreviewError(null)
           setErrorCount(0)
         } else {
-          setCameraIp('')
-          setCameraPort(0)
+          setPreviewUrl(null)
           setCameraError(null)
           setPreviewError(null)
           setFrameSrc(null)
           setErrorCount(0)
         }
+      }
+    )
+
+    const unlistenPreviewUrl = listen<{ preview_url: string | null }>(
+      'camera-preview-url-changed',
+      (event) => {
+        setPreviewUrl(event.payload.preview_url)
       }
     )
 
@@ -113,6 +119,7 @@ function DeviceCameraRoute() {
 
     return () => {
       unlistenCamera.then((fn) => fn()).catch(() => {})
+      unlistenPreviewUrl.then((fn) => fn()).catch(() => {})
       unlistenCameraConfig.then((fn) => fn()).catch(() => {})
       unlistenVirtualCamera.then((fn) => fn()).catch(() => {})
     }
@@ -167,25 +174,23 @@ function DeviceCameraRoute() {
   }
 
   useEffect(() => {
-    if (!cameraStreaming || !cameraIp || !cameraPort) {
+    if (!cameraStreaming || !previewUrl) {
       setFrameSrc(null)
       return
     }
 
     const loadStream = async () => {
       try {
-        // The phone's stream needs a secret that only the desktop backend holds, so the
-        // preview always comes from the local relay.
-        setFrameSrc(`http://127.0.0.1:40001/?t=${Date.now()}`)
+        setFrameSrc(`${previewUrl}?t=${Date.now()}`)
       } catch (err) {
         console.error('Failed to initialize stream feed:', err)
         setPreviewError('Failed to initialize camera preview feed.')
       }
     }
 
-    const t = setTimeout(loadStream, 400)
+    const t = setTimeout(loadStream, 250)
     return () => clearTimeout(t)
-  }, [cameraStreaming, cameraIp, cameraPort, cameraConfig.useAdb])
+  }, [cameraStreaming, previewUrl, cameraConfig.useAdb])
 
   return (
     <div style={{
@@ -390,7 +395,7 @@ function DeviceCameraRoute() {
         </div>
 
         {/* Live Stream Preview (when active) */}
-        {cameraStreaming && cameraIp && cameraPort && (
+        {cameraStreaming && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             <div style={{
               background: 'var(--bg-surface)',
@@ -431,8 +436,8 @@ function DeviceCameraRoute() {
                       const nextCount = c + 1
                       if (nextCount < 15) {
                         setTimeout(() => {
-                          if (cameraStreaming) {
-                            setFrameSrc(`http://127.0.0.1:40001/?t=${Date.now()}`)
+                          if (cameraStreaming && previewUrl) {
+                            setFrameSrc(`${previewUrl}?t=${Date.now()}`)
                           }
                         }, 500)
                       } else {

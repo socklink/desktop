@@ -94,33 +94,38 @@ pub async fn toggle_mic_stream(
 pub async fn start_virtual_mic(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    ip: String,
     port: u16,
     sample_rate: u32,
     channels: u16,
     use_adb: bool,
     token: String,
+    tls_stream_rx: Option<std::sync::mpsc::Receiver<std::net::TcpStream>>,
 ) -> Result<(), String> {
     let mut running_guard = state.virtual_mic_running.lock().unwrap();
     if running_guard.is_some() {
         return Ok(());
     }
 
-    if use_adb {
+    let source = if use_adb {
         let adb_cmd = find_adb_path();
         let _ = create_command(&adb_cmd)
             .args(&["forward", "tcp:40002", &format!("tcp:{}", port)])
             .output();
-    }
+        crate::system::virtual_mic::MicStreamSource::Adb {
+            connect_addr: "127.0.0.1:40002".to_string(),
+            token,
+        }
+    } else {
+        let rx = tls_stream_rx
+            .ok_or_else(|| "Missing TLS microphone stream receiver".to_string())?;
+        crate::system::virtual_mic::MicStreamSource::TlsAttached(rx)
+    };
 
     let mic = crate::system::virtual_mic::VirtualMicrophone::create(
         app,
-        ip,
-        if use_adb { 40002 } else { port },
+        source,
         sample_rate,
         channels,
-        use_adb,
-        token,
     )?;
 
     *running_guard = Some(mic);
@@ -131,6 +136,10 @@ pub async fn start_virtual_mic(
 pub async fn stop_virtual_mic(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    {
+        let mut pending = state.pending_mic_stream.lock().unwrap();
+        *pending = None;
+    }
     let mut running_guard = state.virtual_mic_running.lock().unwrap();
     *running_guard = None;
     let adb_cmd = find_adb_path();

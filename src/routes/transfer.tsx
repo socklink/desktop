@@ -14,7 +14,7 @@ type TransferProgress = {
   bytes_received: number
   total_bytes: number
   speed_bytes_per_sec: number
-  status?: 'Receiving' | 'Decoding' | 'Verifying' | 'Saving'
+  status?: 'Sending' | 'Receiving' | 'Decoding' | 'Verifying' | 'Saving'
 }
 
 function formatBytes(bytes: number): string {
@@ -27,6 +27,12 @@ function formatBytes(bytes: number): string {
 
 function formatSpeed(bytesPerSec: number): string {
   return formatBytes(bytesPerSec) + '/s'
+}
+
+function formatEta(seconds: number): string {
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`
+  if (seconds >= 60) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+  return `${seconds}s`
 }
 
 function TransferComponent() {
@@ -47,6 +53,10 @@ function TransferComponent() {
 
     const unlistenStart = listen<string>('file-transfer-started', () => {
       setStatus('receiving')
+      // Replace the previous file's details before the first progress event arrives.
+      invoke<TransferProgress | null>('get_active_transfer')
+        .then((data) => { if (data) setTransfer(data) })
+        .catch(() => {})
     })
 
     const unlistenProgress = listen<TransferProgress>('file-transfer-progress', (event) => {
@@ -65,7 +75,8 @@ function TransferComponent() {
     }
   }, [])
 
-  const isValidating = transfer && transfer.status && transfer.status !== 'Receiving'
+  const isSending = transfer?.status === 'Sending'
+  const isValidating = transfer && transfer.status && transfer.status !== 'Receiving' && !isSending
 
   const percent = isValidating
     ? 100
@@ -148,7 +159,7 @@ function TransferComponent() {
                   {transfer.status === 'Decoding' ? 'Decoding File...' :
                    transfer.status === 'Verifying' ? 'Verifying Integrity...' :
                    transfer.status === 'Saving' ? 'Saving to Disk...' :
-                   'Receiving File...'}
+                   isSending ? 'Sending File...' : 'Receiving File...'}
                 </h3>
                 <p style={{ fontSize: 14, color: 'var(--text-secondary)', wordBreak: 'break-all' }}>{transfer.filename}</p>
               </div>
@@ -194,7 +205,7 @@ function TransferComponent() {
                   <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)' }}>
                     {isValidating
                       ? (transfer.status === 'Decoding' ? 'Decoding...' : transfer.status === 'Verifying' ? 'Verifying...' : 'Saving...')
-                      : (eta !== null ? `${eta}s` : 'Calculating...')}
+                      : (eta !== null ? formatEta(eta) : 'Calculating...')}
                   </div>
                 </div>
               </div>
@@ -214,7 +225,9 @@ function TransferComponent() {
 
               <div style={{ textAlign: 'center' }}>
                 <h3 style={{ fontSize: 18, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>Transfer Completed</h3>
-                <p style={{ fontSize: 14, color: 'var(--text-secondary)' }}>The file was saved to your Downloads folder.</p>
+                <p style={{ fontSize: 14, color: 'var(--text-secondary)' }}>
+                  {isSending ? 'Finished sending to your device.' : 'The file was saved to your Downloads folder.'}
+                </p>
               </div>
 
               <button
@@ -240,7 +253,7 @@ function TransferComponent() {
 
               <div style={{ textAlign: 'center' }}>
                 <h3 style={{ fontSize: 18, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>No Active Transfer</h3>
-                <p style={{ fontSize: 14, color: 'var(--text-secondary)' }}>Ready to receive files from paired Android devices.</p>
+                <p style={{ fontSize: 14, color: 'var(--text-secondary)' }}>Ready to send and receive files with paired Android devices.</p>
               </div>
 
               <button

@@ -31,11 +31,72 @@ fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+pub enum MicStreamSource {
+    Adb {
+        connect_addr: String,
+        token: String,
+    },
+    TlsAttached(std::sync::mpsc::Receiver<std::net::TcpStream>),
+}
+
+fn acquire_mic_stream(
+    source: MicStreamSource,
+    running: &AtomicBool,
+) -> Result<std::net::TcpStream, String> {
+    use std::io::Write as _;
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    match source {
+        MicStreamSource::Adb {
+            connect_addr,
+            token,
+        } => {
+            let mut stream = TcpStream::connect(&connect_addr)
+                .map_err(|e| format!("Connection failed: {e}"))?;
+            stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
+            stream.set_nodelay(true).ok();
+            stream
+                .write_all(format!("{token}\n").as_bytes())
+                .and_then(|_| stream.flush())
+                .map_err(|e| format!("Failed to send stream token: {e}"))?;
+            Ok(stream)
+        }
+        MicStreamSource::TlsAttached(rx) => {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if !running.load(Ordering::Relaxed) {
+                    return Err("Microphone stream cancelled".to_string());
+                }
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(mut stream) => {
+                        stream.set_nonblocking(false).ok();
+                        stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
+                        stream.set_nodelay(true).ok();
+                        stream
+                            .write_all(b"OK\n")
+                            .and_then(|_| stream.flush())
+                            .map_err(|e| format!("Failed to acknowledge TLS mic stream: {e}"))?;
+                        return Ok(stream);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if Instant::now() >= deadline {
+                            return Err("Timed out waiting for encrypted microphone stream".to_string());
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("Encrypted microphone channel closed".to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn play_mic_audio_linux(
     app: AppHandle,
-    connect_addr: String,
-    token: String,
+    source: MicStreamSource,
     sample_rate: u32,
     channels: u16,
     running: Arc<AtomicBool>,
@@ -84,30 +145,19 @@ fn play_mic_audio_linux(
     }
 
     use std::io::Read;
-    use std::net::TcpStream;
-    use std::time::Duration;
 
-    let stream_res = TcpStream::connect(&connect_addr);
-    let mut stream = match stream_res {
+    let mut stream = match acquire_mic_stream(source, &running) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[virtual_mic] Failed to connect to audio server at {connect_addr}: {e}");
+            eprintln!("[virtual_mic] Failed to acquire audio stream: {e}");
             app.emit(
                 "virtual-mic-state-changed",
-                serde_json::json!({ "active": false, "error": format!("Connection failed: {e}") }),
+                serde_json::json!({ "active": false, "error": e }),
             )
             .ok();
             return;
         }
     };
-
-    stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
-    stream.set_nodelay(true).ok();
-    // First line authenticates us to the phone's mic server.
-    if std::io::Write::write_all(&mut stream, format!("{token}\n").as_bytes()).is_err() {
-        eprintln!("[virtual_mic] Failed to send stream token");
-        return;
-    }
 
     app.emit(
         "virtual-mic-state-changed",
@@ -183,8 +233,7 @@ fn play_mic_audio_linux(
 #[cfg(target_os = "windows")]
 fn play_mic_audio_windows(
     app: AppHandle,
-    connect_addr: String,
-    token: String,
+    source: MicStreamSource,
     sample_rate: u32,
     _channels: u16,
     running: Arc<AtomicBool>,
@@ -193,8 +242,6 @@ fn play_mic_audio_windows(
 ) {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::io::Read;
-    use std::net::TcpStream;
-    use std::time::Duration;
 
     let host = cpal::default_host();
     let device = host
@@ -270,26 +317,18 @@ fn play_mic_audio_windows(
         return;
     }
 
-    let stream_res = TcpStream::connect(&connect_addr);
-    let mut tcp_stream = match stream_res {
+    let mut tcp_stream = match acquire_mic_stream(source, &running) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[virtual_mic] Failed to connect to audio server at {connect_addr}: {e}");
+            eprintln!("[virtual_mic] Failed to acquire audio stream: {e}");
             app.emit(
                 "virtual-mic-state-changed",
-                serde_json::json!({ "active": false, "error": format!("Connection failed: {e}") }),
+                serde_json::json!({ "active": false, "error": e }),
             )
             .ok();
             return;
         }
     };
-
-    tcp_stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
-    tcp_stream.set_nodelay(true).ok();
-    if std::io::Write::write_all(&mut tcp_stream, format!("{token}\n").as_bytes()).is_err() {
-        eprintln!("[virtual_mic] Failed to send stream token");
-        return;
-    }
 
     app.emit(
         "virtual-mic-state-changed",
@@ -371,24 +410,15 @@ fn play_mic_audio_windows(
 impl VirtualMicrophone {
     pub fn create(
         app: AppHandle,
-        ip: String,
-        port: u16,
+        source: MicStreamSource,
         sample_rate: u32,
         channels: u16,
-        use_adb: bool,
-        token: String,
     ) -> Result<Self, String> {
         #[cfg(not(target_os = "windows"))]
         let (null_sink_id, remap_source_id) = Self::setup_pulse_modules()?;
 
         #[cfg(target_os = "windows")]
         let (null_sink_id, remap_source_id) = (None, None);
-
-        let connect_addr = if use_adb {
-            format!("127.0.0.1:{port}")
-        } else {
-            format!("{ip}:{port}")
-        };
 
         let pacat_child = Arc::new(Mutex::new(None));
         let running = Arc::new(AtomicBool::new(true));
@@ -405,8 +435,7 @@ impl VirtualMicrophone {
             thread::spawn(move || {
                 play_mic_audio_linux(
                     app,
-                    connect_addr,
-                    token,
+                    source,
                     sample_rate,
                     channels,
                     r_clone,
@@ -422,8 +451,7 @@ impl VirtualMicrophone {
             thread::spawn(move || {
                 play_mic_audio_windows(
                     app,
-                    connect_addr,
-                    token,
+                    source,
                     sample_rate,
                     channels,
                     r_clone,
