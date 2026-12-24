@@ -20,9 +20,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use polling::{Event, Events, Poller};
 use rand::RngExt as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::{ServerConfig, ServerConnection};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
@@ -32,6 +33,12 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 64;
 /// Simultaneous proxied connections from one IP address.
 const MAX_CONNECTIONS_PER_IP: usize = 8;
+/// Give up when pending data cannot be written for this long.
+const STALL_DEADLINE: Duration = Duration::from_secs(30);
+/// Bytes moved per read in each direction.
+const RELAY_BUFFER: usize = 64 * 1024;
+const TLS_KEY: usize = 0;
+const INNER_KEY: usize = 1;
 
 pub struct TlsIdentity {
     pub config: Arc<ServerConfig>,
@@ -256,71 +263,163 @@ fn pump(
     inner_port: u16,
     config: Arc<ServerConfig>,
 ) -> Result<(), String> {
-    tcp.set_nonblocking(false).map_err(|e| e.to_string())?;
     tcp.set_nodelay(true).ok();
     enable_keepalive(&tcp);
-    tcp.set_read_timeout(Some(Duration::from_millis(20)))
-        .map_err(|e| e.to_string())?;
-    tcp.set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())?;
 
-    let conn = ServerConnection::new(config).map_err(|e| e.to_string())?;
-    let mut tls = StreamOwned::new(conn, tcp);
+    let mut conn = ServerConnection::new(config).map_err(|e| e.to_string())?;
+    // `relay` only reads more plaintext once the previous batch has left the
+    // socket, so the TLS send buffer is bounded without rustls's own limit.
+    conn.set_buffer_limit(None);
 
     let mut inner = TcpStream::connect(("127.0.0.1", inner_port)).map_err(|e| e.to_string())?;
     inner.set_nodelay(true).ok();
     inner
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())?;
-    inner
-        .set_read_timeout(Some(Duration::from_millis(2)))
-        .map_err(|e| e.to_string())?;
-    inner
         .write_all(format!("PROXY {} {}\n", proxy_secret(), ip).as_bytes())
         .map_err(|e| e.to_string())?;
 
-    let started = Instant::now();
-    let mut from_tls = vec![0u8; 64 * 1024];
-    let mut from_inner = vec![0u8; 64 * 1024];
+    tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+    inner.set_nonblocking(true).map_err(|e| e.to_string())?;
 
-    let result = loop {
-        match tls.read(&mut from_tls) {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                if let Err(e) = inner.write_all(&from_tls[..n]) {
-                    break Err(format!("inner write: {e}"));
-                }
-            }
-            Err(ref e) if is_timeout(e) => {}
-            Err(e) => break Err(format!("tls read: {e}")),
+    let poller = Poller::new().map_err(|e| format!("poller setup failed: {e}"))?;
+    // SAFETY: both sockets are deleted from the poller below, before they drop.
+    unsafe {
+        poller
+            .add(&tcp, Event::none(TLS_KEY))
+            .map_err(|e| format!("poller add failed: {e}"))?;
+        if let Err(e) = poller.add(&inner, Event::none(INNER_KEY)) {
+            let _ = poller.delete(&tcp);
+            return Err(format!("poller add failed: {e}"));
         }
+    }
 
-        if tls.conn.is_handshaking() && started.elapsed() > HANDSHAKE_DEADLINE {
-            break Err("TLS handshake timed out".to_string());
-        }
+    let result = relay(&mut conn, &tcp, &inner, &poller);
 
-        match inner.read(&mut from_inner) {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                if let Err(e) = tls.write_all(&from_inner[..n]) {
-                    break Err(format!("tls write: {e}"));
-                }
-                match tls.flush() {
-                    Ok(()) => {}
-                    Err(ref e) if is_timeout(e) => {}
-                    Err(e) => break Err(format!("tls flush: {e}")),
-                }
-            }
-            Err(ref e) if is_timeout(e) => {}
-            Err(e) => break Err(format!("inner read: {e}")),
-        }
-    };
-
-    tls.conn.send_close_notify();
-    let _ = tls.flush();
-    let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+    let _ = poller.delete(&tcp);
+    let _ = poller.delete(&inner);
+    conn.send_close_notify();
+    let _ = conn.write_tls(&mut &tcp);
+    let _ = tcp.shutdown(std::net::Shutdown::Both);
     let _ = inner.shutdown(std::net::Shutdown::Both);
     result
+}
+
+/// Forward bytes both ways between the non-blocking sockets until either side
+/// closes. It sleeps only when neither direction can move, so an idle side never
+/// delays the busy one.
+fn relay(
+    conn: &mut ServerConnection,
+    mut tcp: &TcpStream,
+    mut inner: &TcpStream,
+    poller: &Poller,
+) -> Result<(), String> {
+    let mut to_inner = vec![0u8; RELAY_BUFFER];
+    let (mut sent, mut filled) = (0, 0); // unsent part of `to_inner`
+    let mut from_inner = vec![0u8; RELAY_BUFFER];
+    let (mut tls_eof, mut inner_eof) = (false, false);
+    let mut events = Events::new();
+    let started = Instant::now();
+    let mut last_progress = started;
+
+    loop {
+        let mut progressed = false;
+
+        // Phone -> desktop.
+        if sent == filled {
+            match conn.reader().read(&mut to_inner) {
+                Ok(0) => tls_eof = true,
+                Ok(n) => (sent, filled) = (0, n),
+                Err(ref e) if is_timeout(e) => match conn.read_tls(&mut tcp) {
+                    Ok(_) => {
+                        progressed = true;
+                        if let Err(e) = conn.process_new_packets() {
+                            let _ = conn.write_tls(&mut tcp); // deliver the alert
+                            return Err(format!("tls read: {e}"));
+                        }
+                    }
+                    Err(ref e) if is_timeout(e) => {}
+                    Err(e) => return Err(format!("tls read: {e}")),
+                },
+                Err(e) => return Err(format!("tls read: {e}")),
+            }
+        }
+        if sent < filled {
+            match inner.write(&to_inner[sent..filled]) {
+                Ok(n) => {
+                    sent += n;
+                    progressed = true;
+                }
+                Err(ref e) if is_timeout(e) => {}
+                Err(e) => return Err(format!("inner write: {e}")),
+            }
+        }
+
+        // Desktop -> phone.
+        if !inner_eof && !conn.is_handshaking() && !conn.wants_write() {
+            match inner.read(&mut from_inner) {
+                Ok(0) => {
+                    inner_eof = true;
+                    conn.send_close_notify();
+                    progressed = true;
+                }
+                Ok(n) => {
+                    conn.writer()
+                        .write_all(&from_inner[..n])
+                        .map_err(|e| format!("tls write: {e}"))?;
+                    progressed = true;
+                }
+                Err(ref e) if is_timeout(e) => {}
+                Err(e) => return Err(format!("inner read: {e}")),
+            }
+        }
+        while conn.wants_write() {
+            match conn.write_tls(&mut tcp) {
+                Ok(0) => break,
+                Ok(_) => progressed = true,
+                Err(ref e) if is_timeout(e) => break,
+                Err(e) => return Err(format!("tls write: {e}")),
+            }
+        }
+
+        // A closing side is done once what it sent has been passed on.
+        if (tls_eof && sent == filled) || (inner_eof && !conn.wants_write()) {
+            return Ok(());
+        }
+        if conn.is_handshaking() && started.elapsed() >= HANDSHAKE_DEADLINE {
+            return Err("TLS handshake timed out".to_string());
+        }
+        if progressed {
+            last_progress = Instant::now();
+            continue;
+        }
+
+        let blocked = sent < filled || conn.wants_write();
+        let timeout = if conn.is_handshaking() {
+            Some(HANDSHAKE_DEADLINE.saturating_sub(started.elapsed()))
+        } else if blocked {
+            if last_progress.elapsed() >= STALL_DEADLINE {
+                return Err("write stalled".to_string());
+            }
+            Some(STALL_DEADLINE.saturating_sub(last_progress.elapsed()))
+        } else {
+            None
+        };
+        let tls_interest = Event::new(TLS_KEY, !tls_eof && sent == filled, conn.wants_write());
+        let inner_interest = Event::new(
+            INNER_KEY,
+            !inner_eof && !conn.is_handshaking() && !conn.wants_write(),
+            sent < filled,
+        );
+        poller
+            .modify(tcp, tls_interest)
+            .and_then(|_| poller.modify(inner, inner_interest))
+            .map_err(|e| format!("poller update failed: {e}"))?;
+        events.clear();
+        match poller.wait(&mut events, timeout) {
+            Ok(_) => {}
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("poll failed: {e}")),
+        }
+    }
 }
 
 /// Read and validate the proxy preamble on a freshly accepted loopback connection.
@@ -402,7 +501,7 @@ mod tests {
     #[test]
     fn proxy_roundtrip_with_real_tls_client() {
         use rustls::pki_types::ServerName;
-        use rustls::{ClientConfig, ClientConnection, RootCertStore};
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
         let certified = rcgen::generate_simple_self_signed(vec!["pzync".to_string()]).unwrap();
         let cert_der = certified.cert.der().to_vec();
@@ -449,6 +548,70 @@ mod tests {
         assert_eq!(&out, b"HELLO");
 
         echo.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        proxy.join().unwrap();
+    }
+
+    /// Bulk data must arrive intact and quickly in both directions, and nothing
+    /// may be lost when the desktop side closes right after writing.
+    #[test]
+    fn proxy_moves_bulk_data_both_ways() {
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+        const LEN: usize = 16 * 1024 * 1024;
+        let pattern: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+
+        let certified = rcgen::generate_simple_self_signed(vec!["pzync".to_string()]).unwrap();
+        let cert_der = certified.cert.der().to_vec();
+        let id = identity_from_der(cert_der.clone(), certified.signing_key.serialize_der()).unwrap();
+
+        let inner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let inner_port = inner.local_addr().unwrap().port();
+        let expected = pattern.clone();
+        let server = thread::spawn(move || {
+            let (mut s, _) = inner.accept().unwrap();
+            read_proxy_preamble(&mut s).unwrap();
+            let mut got = vec![0u8; LEN];
+            s.read_exact(&mut got).unwrap();
+            assert!(got == expected, "upload corrupted");
+            s.write_all(&expected).unwrap();
+        });
+
+        let public = TcpListener::bind("127.0.0.1:0").unwrap();
+        let public_port = public.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop2, cfg) = (stop.clone(), id.config.clone());
+        let proxy = thread::spawn(move || run_proxy(public, inner_port, cfg, stop2));
+
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(cert_der)).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let conn = ClientConnection::new(
+            Arc::new(client_cfg),
+            ServerName::try_from("pzync").unwrap(),
+        )
+        .unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", public_port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+
+        let started = Instant::now();
+        tls.write_all(&pattern).unwrap();
+        tls.flush().unwrap();
+        let mut got = Vec::with_capacity(LEN);
+        tls.read_to_end(&mut got).unwrap();
+        let took = started.elapsed();
+        assert!(got == pattern, "download corrupted: {} bytes", got.len());
+        // Generous for a debug build; the old timeout-driven loop took far longer.
+        assert!(took < Duration::from_secs(8), "proxy too slow: {took:?}");
+
+        server.join().unwrap();
         stop.store(true, Ordering::Relaxed);
         proxy.join().unwrap();
     }

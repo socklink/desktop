@@ -4,7 +4,6 @@ import { Wifi, Settings, Rocket, Smartphone, AlertTriangle } from 'lucide-react'
 import { usePeers } from '../hooks/use-peers'
 import { getBrand } from '../utils/device'
 import { DeviceCard } from '../components/ui/device-card'
-import { PairModal } from '../components/layout/pair-modal'
 import { check } from '@tauri-apps/plugin-updater'
 import { invoke } from '@tauri-apps/api/core'
 import { isEnabled, enable } from '@tauri-apps/plugin-autostart'
@@ -101,11 +100,8 @@ function RouteComponent() {
     pending,
     broadcasting,
     refreshPeers,
-    resolvePairRequest,
     toggleBroadcasting,
   } = usePeers()
-
-  const currentRequest = pending[0]
 
   return (
     <div className="app-shell">
@@ -339,9 +335,6 @@ function RouteComponent() {
         </div>
       </main>
 
-      {currentRequest && (
-        <PairModal request={currentRequest} onResolve={resolvePairRequest} />
-      )}
     </div>
   )
 }

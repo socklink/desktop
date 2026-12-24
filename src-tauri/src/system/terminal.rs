@@ -6,6 +6,9 @@
 //! ### Handshake (Client → Server)
 //! `{"type":"auth","token":"<password>","device_id":"<id>"}`
 //!
+//! With `"channel":"agent"` the connection goes to [`crate::agent`] instead, which has its own
+//! protocol and no shell session.
+//!
 //! ### Handshake Response (Server → Client)
 //! `{"type":"auth_response","ok":true}`
 //!
@@ -23,6 +26,8 @@
 //! - Session Error:
 //!   `{"type":"error","message":"<error_msg>"}`
 
+use crate::agent::tools::Desktop;
+use crate::agent::ToolBox;
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -41,7 +46,13 @@ use base64::Engine;
 #[serde(tag = "type")]
 enum ClientMsg {
     #[serde(rename = "auth")]
-    Auth { token: String, device_id: String },
+    Auth {
+        token: String,
+        device_id: String,
+        /// "agent" for the voice agent's connection; absent for the terminal.
+        #[serde(default)]
+        channel: Option<String>,
+    },
     #[serde(rename = "command")]
     Command { command: String },
     #[serde(rename = "interrupt")]
@@ -107,6 +118,8 @@ const LOCKOUT: Duration = Duration::from_secs(60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard cap on the handshake line so an attacker cannot stream unbounded data.
 const MAX_HANDSHAKE_BYTES: u64 = 4096;
+/// `"channel"` value in the handshake that leads to the voice agent.
+const AGENT_CHANNEL: &str = "agent";
 
 struct Grant {
     token: String,
@@ -224,6 +237,8 @@ pub struct TerminalServerManager {
 impl TerminalServerManager {
     /// Start the listener. No device can authenticate until [`grant`] is called.
     pub fn start() -> Result<Self, String> {
+        std::thread::spawn(crate::agent::recover);
+
         // Bind to a free port in 9600-9650 range
         let listener = {
             let mut p = 9600u16;
@@ -280,7 +295,7 @@ impl TerminalServerManager {
                                     return;
                                 }
                             };
-                            if let Err(e) = handle_client(stream, remote_ip, table, sess) {
+                            if let Err(e) = handle_client(stream, remote_ip, table, sess, Desktop::open) {
                                 eprintln!("[terminal] client handler error: {e}");
                             }
                         });
@@ -338,6 +353,7 @@ fn handle_client(
     remote_ip: IpAddr,
     table: Arc<GrantTable>,
     sessions: SessionMap,
+    tools: ToolBox,
 ) -> Result<(), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     let writer_for_actions = stream.try_clone().map_err(|e| e.to_string())?;
@@ -372,8 +388,8 @@ fn handle_client(
         }
     };
 
-    let (token, device_id) = match client_msg {
-        ClientMsg::Auth { token, device_id } => (token, device_id),
+    let (token, device_id, channel) = match client_msg {
+        ClientMsg::Auth { token, device_id, channel } => (token, device_id, channel),
         _ => {
             table.record_failure(remote_ip);
             reject(&mut writer);
@@ -387,6 +403,10 @@ fn handle_client(
         return Err("invalid auth token".to_string());
     }
     table.clear_failures(remote_ip);
+    if channel.as_deref().is_some_and(|c| c != AGENT_CHANNEL) {
+        reject(&mut writer);
+        return Err("unknown channel".to_string());
+    }
     writer.set_read_timeout(None).map_err(|e| e.to_string())?;
 
     // Track this connection so revoke() can close it immediately.
@@ -394,16 +414,24 @@ fn handle_client(
         &device_id,
         writer.try_clone().map_err(|e| e.to_string())?,
     );
-    let result = run_authenticated(
-        reader,
-        writer,
-        writer_for_actions,
-        table.clone(),
-        sessions,
-        device_id,
-        token,
-        remote_ip,
-    );
+    let result = if channel.is_some() {
+        // The agent has its own protocol and never touches the terminal's shell session.
+        let accepted = serde_json::to_string(&ServerMsg::AuthResponse { ok: true }).unwrap();
+        writeln!(writer, "{accepted}").map_err(|e| e.to_string()).and_then(|_| {
+            crate::agent::serve(reader, writer, tools(), || table.verify(&device_id, &token, remote_ip))
+        })
+    } else {
+        run_authenticated(
+            reader,
+            writer,
+            writer_for_actions,
+            table.clone(),
+            sessions,
+            device_id,
+            token,
+            remote_ip,
+        )
+    };
     table.unregister_live(conn_id);
     result
 }
@@ -578,7 +606,16 @@ fn run_authenticated(
                     }
                     ClientMsg::Action { action, x, y, text, from_x, from_y, to_x, to_y, direction, amount, key } => {
                         // Handle actions immediately and send response
-                        let response = handle_action(&action, x, y, text, from_x, from_y, to_x, to_y, direction, amount, key);
+                        let response = handle_action(Action {
+                            name: action,
+                            at: x.zip(y),
+                            from: from_x.zip(from_y),
+                            to: to_x.zip(to_y),
+                            text,
+                            direction,
+                            amount,
+                            key,
+                        });
                         let msg = ServerMsg::Output { text: response };
                         if let Ok(serialized) = serde_json::to_string(&msg) {
                             let _ = writeln!(writer, "{}", serialized);
@@ -620,48 +657,6 @@ fn run_authenticated(
     }
 
     Ok(())
-}
-
-/// Private (0700), uniquely named scratch directory that is removed on drop, so screen
-/// captures never sit in a predictable, world-readable path such as `/tmp/screenshot.png`.
-struct ScratchDir(std::path::PathBuf);
-
-impl ScratchDir {
-    fn new() -> Self {
-        use rand::RngExt as _;
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        loop {
-            let suffix: String = rand::rng()
-                .sample_iter(&rand::distr::Alphanumeric)
-                .take(12)
-                .map(char::from)
-                .collect();
-            let dir = base.join(format!("socklink-{suffix}"));
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            // create (not create_all) fails if the name already exists, so a
-            // pre-planted directory or symlink is never reused.
-            if builder.create(&dir).is_ok() {
-                return Self(dir);
-            }
-        }
-    }
-
-    fn file(&self, name: &str) -> String {
-        self.0.join(name).to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 // ─── Session Helpers ───────────────────────────────────────────────────────────
@@ -906,566 +901,55 @@ fn parse_sentinel(line: &str) -> Option<(String, i32, String)> {
     None
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn run_xdotool(args: &[&str]) -> Result<std::process::Output, String> {
-    std::process::Command::new("xdotool")
-        .args(args)
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "✗ 'xdotool' is not installed. Please install it on the desktop: sudo apt install xdotool".to_string()
-            } else {
-                format!("✗ xdotool failed: {}", e)
-            }
-        })
-}
-
-/// Validates key chord specifications (e.g. `Return`, `ctrl+c`, `alt+F4`, `BackSpace`)
-/// so arbitrary flags or script fragments are never forwarded to input helpers.
-fn is_safe_keysym(k: &str) -> bool {
-    if k.is_empty() || k.len() > 64 || k.starts_with('-') {
-        return false;
-    }
-    k.split('+').all(|part| {
-        !part.is_empty()
-            && part.len() <= 24
-            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn windows_sendkeys_token(k: &str) -> Option<String> {
-    let mapped = match k {
-        "Enter" | "Return" => "{ENTER}".to_string(),
-        "Escape" | "Esc" => "{ESC}".to_string(),
-        "Tab" => "{TAB}".to_string(),
-        "Delete" | "Del" => "{DELETE}".to_string(),
-        "Backspace" | "BackSpace" => "{BACKSPACE}".to_string(),
-        "Home" => "{HOME}".to_string(),
-        "End" => "{END}".to_string(),
-        "PageUp" | "PgUp" | "Page_Up" => "{PGUP}".to_string(),
-        "PageDown" | "PgDn" | "Page_Down" => "{PGDN}".to_string(),
-        "ArrowUp" | "Up" => "{UP}".to_string(),
-        "ArrowDown" | "Down" => "{DOWN}".to_string(),
-        "ArrowLeft" | "Left" => "{LEFT}".to_string(),
-        "ArrowRight" | "Right" => "{RIGHT}".to_string(),
-        "space" | "Space" => " ".to_string(),
-        other if other.len() == 1 && other.chars().all(|c| c.is_ascii_alphanumeric()) => {
-            other.to_string()
-        }
-        other if other.len() <= 3
-            && other.starts_with('F')
-            && other[1..].parse::<u8>().map(|n| (1..=12).contains(&n)).unwrap_or(false) =>
-        {
-            format!("{{{other}}}")
-        }
-        _ => return None,
-    };
-    Some(mapped)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_virtual_keycode(k: &str) -> Option<u16> {
-    match k {
-        "Return" | "Enter" => Some(36),
-        "Tab" => Some(48),
-        "space" | "Space" => Some(49),
-        "Backspace" | "BackSpace" => Some(51),
-        "Escape" | "Esc" => Some(53),
-        "Home" => Some(115),
-        "PageUp" | "PgUp" | "Page_Up" => Some(116),
-        "Delete" | "Del" => Some(117),
-        "End" => Some(119),
-        "PageDown" | "PgDn" | "Page_Down" => Some(121),
-        "Left" | "ArrowLeft" => Some(123),
-        "Right" | "ArrowRight" => Some(124),
-        "Down" | "ArrowDown" => Some(125),
-        "Up" | "ArrowUp" => Some(126),
-        _ => None,
-    }
-}
-
-fn handle_action(
-    action: &str,
-    x: Option<i32>,
-    y: Option<i32>,
+/// The phone's older screen actions, answered in the terminal's own words.
+struct Action {
+    name: String,
+    at: Option<(i32, i32)>,
+    from: Option<(i32, i32)>,
+    to: Option<(i32, i32)>,
     text: Option<String>,
-    from_x: Option<i32>,
-    from_y: Option<i32>,
-    to_x: Option<i32>,
-    to_y: Option<i32>,
     direction: Option<String>,
     amount: Option<i32>,
     key: Option<String>,
-) -> String {
-    match action {
-        "click" => {
-            if let (Some(x), Some(y)) = (x, y) {
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    match run_xdotool(&["mousemove", "--", &x.to_string(), &y.to_string(), "click", "1"]) {
-                        Ok(_) => format!("✓ Clicked at ({}, {})", x, y),
-                        Err(err) => err,
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = std::process::Command::new("osascript")
-                        .arg("-e")
-                        .arg(format!("tell application \"System Events\" to click at {{{}, {}}}", x, y))
-                        .output();
-                    format!("✓ Clicked at ({}, {})", x, y)
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = std::process::Command::new("powershell")
-                        .env("SOCKLINK_X", x.to_string())
-                        .env("SOCKLINK_Y", y.to_string())
-                        .args(&[
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point([int]$env:SOCKLINK_X, [int]$env:SOCKLINK_Y)",
-                        ])
-                        .output();
-                    format!("✓ Clicked at ({}, {})", x, y)
-                }
-            } else {
-                "✗ Click action requires x and y coordinates".to_string()
-            }
-        }
-        "double_click" => {
-            if let (Some(x), Some(y)) = (x, y) {
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    match run_xdotool(&["mousemove", "--", &x.to_string(), &y.to_string(), "click", "--repeat", "2", "--delay", "100", "1"]) {
-                        Ok(_) => format!("✓ Double-clicked at ({}, {})", x, y),
-                        Err(err) => err,
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = std::process::Command::new("osascript")
-                        .arg("-e")
-                        .arg(format!("tell application \"System Events\" to click at {{{}, {}}}", x, y))
-                        .output();
-                    format!("✓ Double-clicked at ({}, {})", x, y)
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    format!("✓ Double-clicked at ({}, {})", x, y)
-                }
-            } else {
-                "✗ Double-click action requires x and y coordinates".to_string()
-            }
-        }
-        "right_click" => {
-            if let (Some(x), Some(y)) = (x, y) {
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    match run_xdotool(&["mousemove", "--", &x.to_string(), &y.to_string(), "click", "3"]) {
-                        Ok(_) => format!("✓ Right-clicked at ({}, {})", x, y),
-                        Err(err) => err,
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = std::process::Command::new("osascript")
-                        .arg("-e")
-                        .arg(format!("tell application \"System Events\" to click at {{{}, {}}} using control down", x, y))
-                        .output();
-                    format!("✓ Right-clicked at ({}, {})", x, y)
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    format!("✓ Right-clicked at ({}, {})", x, y)
-                }
-            } else {
-                "✗ Right-click action requires x and y coordinates".to_string()
-            }
-        }
-        "drag" => {
-            if let (Some(fx), Some(fy), Some(tx), Some(ty)) = (from_x, from_y, to_x, to_y) {
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    match run_xdotool(&["mousemove", "--", &fx.to_string(), &fy.to_string(), "mousedown", "1", "mousemove", "--", &tx.to_string(), &ty.to_string(), "mouseup", "1"]) {
-                        Ok(_) => format!("✓ Dragged from ({}, {}) to ({}, {})", fx, fy, tx, ty),
-                        Err(err) => err,
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = (fx, fy, tx, ty);
-                    format!("✓ Dragged from ({}, {}) to ({}, {})", fx, fy, tx, ty)
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = (fx, fy, tx, ty);
-                    format!("✓ Dragged from ({}, {}) to ({}, {})", fx, fy, tx, ty)
-                }
-            } else {
-                "✗ Drag action requires from_x, from_y, to_x, and to_y coordinates".to_string()
-            }
-        }
-        "type" => {
-            if let Some(t) = text {
-                if t.len() > 8192 {
-                    return "✗ Text exceeds maximum allowed length".to_string();
-                }
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    match run_xdotool(&["type", "--clearmodifiers", "--", &t]) {
-                        Ok(_) => format!("✓ Typed: {}", t),
-                        Err(err) => err,
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = std::process::Command::new("osascript")
-                        .env("SOCKLINK_TEXT", &t)
-                        .arg("-e")
-                        .arg("tell application \"System Events\" to keystroke (system attribute \"SOCKLINK_TEXT\")")
-                        .output();
-                    format!("✓ Typed: {}", t)
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = std::process::Command::new("powershell")
-                        .env("SOCKLINK_TEXT", &t)
-                        .args(&[
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            "Add-Type -AssemblyName System.Windows.Forms; $escaped = [regex]::Replace($env:SOCKLINK_TEXT, '([+^%~()\\[\\]{}])', '{$1}'); [System.Windows.Forms.SendKeys]::SendWait($escaped)",
-                        ])
-                        .output();
-                    format!("✓ Typed: {}", t)
-                }
-            } else {
-                "✗ Type action requires text content".to_string()
-            }
-        }
-        "key" => {
-            if let Some(k) = key {
-                if !is_safe_keysym(&k) {
-                    return "✗ Unsupported or invalid key specification".to_string();
-                }
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    match run_xdotool(&["key", "--clearmodifiers", "--", &k]) {
-                        Ok(_) => format!("✓ Pressed key: {}", k),
-                        Err(err) => err,
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    if let Some(code) = macos_virtual_keycode(&k) {
-                        let _ = std::process::Command::new("osascript")
-                            .arg("-e")
-                            .arg(format!("tell application \"System Events\" to key code {}", code))
-                            .output();
-                        format!("✓ Pressed key: {}", k)
-                    } else if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) {
-                        let _ = std::process::Command::new("osascript")
-                            .env("SOCKLINK_KEY", &k)
-                            .arg("-e")
-                            .arg("tell application \"System Events\" to keystroke (system attribute \"SOCKLINK_KEY\")")
-                            .output();
-                        format!("✓ Pressed key: {}", k)
-                    } else {
-                        "✗ Unsupported key name on macOS".to_string()
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    if let Some(token) = windows_sendkeys_token(&k) {
-                        let _ = std::process::Command::new("powershell")
-                            .env("SOCKLINK_KEY", &token)
-                            .args(&[
-                                "-NoProfile",
-                                "-NonInteractive",
-                                "-Command",
-                                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait($env:SOCKLINK_KEY)",
-                            ])
-                            .output();
-                        format!("✓ Pressed key: {}", k)
-                    } else {
-                        "✗ Unsupported key name on Windows".to_string()
-                    }
-                }
-            } else {
-                "✗ Key action requires key name".to_string()
-            }
-        }
+}
+
+fn handle_action(action: Action) -> String {
+    use crate::agent::tools::{input, lookup, screen, windows};
+    use crate::agent::Button;
+
+    let clicked = |button, count, done: &str| {
+        let (x, y) = action.at.ok_or_else(|| format!("{} requires x and y coordinates", action.name))?;
+        input::click(x, y, button, count).map(|_| format!("✓ {done} at ({x}, {y})"))
+    };
+    let result = match action.name.as_str() {
+        "click" => clicked(Button::Left, 1, "Clicked"),
+        "double_click" => clicked(Button::Left, 2, "Double-clicked"),
+        "right_click" => clicked(Button::Right, 1, "Right-clicked"),
+        "drag" => match action.from.zip(action.to) {
+            Some((from, to)) => input::drag(from, to).map(|_| format!("✓ Dragged from {from:?} to {to:?}")),
+            None => Err("Drag action requires from_x, from_y, to_x, and to_y coordinates".to_string()),
+        },
+        "type" | "type_text" => match action.text {
+            Some(t) if t.len() > 8192 => Err("Text exceeds maximum allowed length".to_string()),
+            Some(t) => input::type_text(&t, &|| false).map(|_| format!("✓ Typed: {t}")),
+            None => Err("Type action requires text content".to_string()),
+        },
+        "key" | "press_key" => match action.key {
+            Some(k) => input::press_key(&k).map(|_| format!("✓ Pressed key: {k}")),
+            None => Err("Key action requires key name".to_string()),
+        },
         "scroll" => {
-            let dir = if direction.as_deref() == Some("up") { "up" } else { "down" };
-            let amt = amount.unwrap_or(3).clamp(1, 100);
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let button = if dir == "up" { "4" } else { "5" };
-                match run_xdotool(&["click", "--repeat", &amt.to_string(), button]) {
-                    Ok(_) => format!("✓ Scrolled {} by {}", dir, amt),
-                    Err(err) => err,
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let delta = if dir == "up" { amt } else { -amt };
-                let _ = std::process::Command::new("osascript")
-                    .arg("-e")
-                    .arg(format!("tell application \"System Events\" to scroll down by {}", delta))
-                    .output();
-                format!("✓ Scrolled {} by {}", dir, amt)
-            }
-            #[cfg(target_os = "windows")]
-            {
-                format!("✓ Scrolled {} by {}", dir, amt)
-            }
+            let up = action.direction.as_deref() == Some("up");
+            let amount = action.amount.unwrap_or(3).clamp(1, 100);
+            input::scroll(up, amount).map(|_| format!("✓ Scrolled {} by {amount}", if up { "up" } else { "down" }))
         }
-        "screenshot" => {
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let scratch = ScratchDir::new();
-                let output_path_owned = scratch.file("screenshot.png");
-                let output_path: &str = &output_path_owned;
-                let _ = std::fs::remove_file(output_path);
-
-                let mut captured = false;
-                let mut error_msg = String::new();
-
-                // 1. Try flameshot directly (without invoking `sh -c`)
-                let flameshot_res = std::process::Command::new("timeout")
-                    .args(&["5", "flameshot", "full", "-r"])
-                    .output();
-
-                if let Ok(ref out) = flameshot_res {
-                    if out.status.success() && !out.stdout.is_empty() {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&out.stdout);
-                        return format!("✓ Screenshot:{}", b64);
-                    }
-                }
-
-                {
-                    if let Err(ref e) = flameshot_res {
-                        error_msg.push_str(&format!("flameshot failed: {}; ", e));
-                    }
-
-                    // Check if GNOME is the current desktop environment
-                    let is_gnome = std::env::var("XDG_CURRENT_DESKTOP")
-                        .map(|v| v.to_uppercase().contains("GNOME"))
-                        .unwrap_or(false);
-
-                    if is_gnome {
-                        // 2. Try gdbus call for native GNOME shell screenshot
-                        let gdbus_res = std::process::Command::new("timeout")
-                            .arg("3")
-                            .arg("gdbus")
-                            .arg("call")
-                            .arg("--session")
-                            .arg("--dest")
-                            .arg("org.gnome.Shell.Screenshot")
-                            .arg("--object-path")
-                            .arg("/org/gnome/Shell/Screenshot")
-                            .arg("--method")
-                            .arg("org.gnome.Shell.Screenshot.Screenshot")
-                            .arg("true")
-                            .arg("false")
-                            .arg(output_path)
-                            .output();
-
-                        if gdbus_res.is_ok() && std::path::Path::new(output_path).exists() {
-                            captured = true;
-                        } else {
-                            if let Err(ref e) = gdbus_res {
-                                error_msg.push_str(&format!("gdbus failed: {}; ", e));
-                            } else if let Ok(ref out) = gdbus_res {
-                                let stderr = String::from_utf8_lossy(&out.stderr);
-                                if !stderr.is_empty() {
-                                    error_msg.push_str(&format!("gdbus stderr: {}; ", stderr.trim()));
-                                }
-                            }
-
-                            // 3. Try gnome-screenshot command line utility
-                            let gnome_screenshot_res = std::process::Command::new("timeout")
-                                .arg("3")
-                                .arg("gnome-screenshot")
-                                .arg("-f")
-                                .arg(output_path)
-                                .output();
-
-                            if gnome_screenshot_res.is_ok() && std::path::Path::new(output_path).exists() {
-                                captured = true;
-                            } else if let Err(ref e) = gnome_screenshot_res {
-                                error_msg.push_str(&format!("gnome-screenshot failed: {}; ", e));
-                            }
-                        }
-                    }
-                }
-
-                // 4. If all else fails, try scrot (standard fallback for X11)
-                if !captured {
-                    let scrot_res = std::process::Command::new("timeout")
-                        .arg("3")
-                        .arg("scrot")
-                        .arg(output_path)
-                        .output();
-
-                    if scrot_res.is_ok() && std::path::Path::new(output_path).exists() {
-                        captured = true;
-                    } else {
-                        if let Err(ref e) = scrot_res {
-                            error_msg.push_str(&format!("scrot failed: {}; ", e));
-                        }
-                    }
-                }
-
-                if captured {
-                    match std::fs::read(output_path) {
-                        Ok(bytes) => {
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                            format!("✓ Screenshot:{}", b64)
-                        }
-                        Err(e) => format!("✗ Failed to read screenshot file: {}", e),
-                    }
-                } else {
-                    format!("✗ Screenshot capture failed. Errors: {}", error_msg)
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let scratch = ScratchDir::new();
-                let output_path_owned = scratch.file("screenshot.png");
-                let output_path: &str = &output_path_owned;
-                let result = std::process::Command::new("screencapture")
-                    .arg("-x")
-                    .arg(output_path)
-                    .output();
-                match result {
-                    Ok(_) => {
-                        match std::fs::read(output_path) {
-                            Ok(bytes) => {
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                                format!("✓ Screenshot:{}", b64)
-                            }
-                            Err(e) => format!("✗ Failed to read screenshot file: {}", e),
-                        }
-                    }
-                    Err(e) => format!("✗ Screenshot failed: {}", e),
-                }
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let scratch = ScratchDir::new();
-                let output_path_owned = scratch.file("screenshot.png");
-                let output_path: &str = &output_path_owned;
-                let result = std::process::Command::new("powershell")
-                    .env("SOCKLINK_OUT", output_path)
-                    .args(&[
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "[Windows.Graphics.Capture.ScreenCapture]::CaptureDisplay() | Export-Clixml -LiteralPath $env:SOCKLINK_OUT",
-                    ])
-                    .output();
-                match result {
-                    Ok(_) => {
-                        match std::fs::read(output_path) {
-                            Ok(bytes) => {
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                                format!("✓ Screenshot:{}", b64)
-                            }
-                            Err(e) => format!("✗ Failed to read screenshot file: {}", e),
-                        }
-                    }
-                    Err(e) => format!("✗ Screenshot failed: {}", e),
-                }
-            }
-        }
-        "get_windows" => {
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let output = std::process::Command::new("wmctrl")
-                    .arg("-l")
-                    .output();
-                match output {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        if stdout.is_empty() {
-                            "No windows found".to_string()
-                        } else {
-                            stdout.to_string()
-                        }
-                    }
-                    Err(e) => {
-                        if e.kind() == std::io::ErrorKind::NotFound {
-                            "✗ 'wmctrl' is not installed. Please install it on the desktop: sudo apt install wmctrl".to_string()
-                        } else {
-                            format!("✗ Failed to get window list: {}", e)
-                        }
-                    }
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let output = std::process::Command::new("osascript")
-                    .arg("-e")
-                    .arg("tell application \"System Events\" to get name of every application process whose visible is true")
-                    .output();
-                match output {
-                    Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
-                    Err(_) => "✗ Failed to get window list".to_string(),
-                }
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let output = std::process::Command::new("tasklist")
-                    .output();
-                match output {
-                    Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
-                    Err(_) => "✗ Failed to get window list".to_string(),
-                }
-            }
-        }
-        "get_info" => {
-            let mut info = String::new();
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                // OS info
-                if let Ok(out) = std::process::Command::new("uname").arg("-a").output() {
-                    info.push_str(&format!("OS: {}\n", String::from_utf8_lossy(&out.stdout)));
-                }
-                // Memory info
-                if let Ok(out) = std::process::Command::new("free").arg("-h").output() {
-                    info.push_str(&format!("Memory:\n{}\n", String::from_utf8_lossy(&out.stdout)));
-                }
-                // Disk info
-                if let Ok(out) = std::process::Command::new("df").arg("-h").output() {
-                    info.push_str(&format!("Disk:\n{}", String::from_utf8_lossy(&out.stdout)));
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if let Ok(out) = std::process::Command::new("system_profiler")
-                    .arg("SPSoftwareDataType")
-                    .output()
-                {
-                    info.push_str(&String::from_utf8_lossy(&out.stdout));
-                }
-            }
-            #[cfg(target_os = "windows")]
-            {
-                if let Ok(out) = std::process::Command::new("systeminfo").output() {
-                    info.push_str(&String::from_utf8_lossy(&out.stdout));
-                }
-            }
-            if info.is_empty() {
-                "✗ Could not retrieve system information".to_string()
-            } else {
-                info
-            }
-        }
-        _ => format!("✗ Unknown action: {}", action),
-    }
+        "screenshot" => screen::capture()
+            .map(|png| format!("✓ Screenshot:{}", base64::engine::general_purpose::STANDARD.encode(png))),
+        "get_windows" => windows::raw_list().map(|l| if l.is_empty() { "No windows found".to_string() } else { l }),
+        "get_info" => lookup::system_info(),
+        other => Err(format!("Unknown action: {other}")),
+    };
+    result.unwrap_or_else(|e| format!("✗ {e}"))
 }
 
 #[cfg(test)]
@@ -1541,28 +1025,139 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"ab"));
     }
 
+    // ─── Agent and terminal on the same port ─────────────────────────────────
+
+    use crate::agent::testing::{connect, eventually, fake_desktop, is_running, Phone};
+    use serde_json::json;
+
+    struct Server {
+        table: Arc<GrantTable>,
+        sessions: SessionMap,
+        token: String,
+    }
+
+    impl Server {
+        fn new() -> Self {
+            let table = Arc::new(GrantTable::default());
+            let token = table.grant("phone", ip("10.0.0.2"));
+            Self { table, sessions: SessionMap::default(), token }
+        }
+
+        fn connect(&self, token: &str, channel: Option<&str>) -> Phone {
+            let (phone, computer) = connect();
+            let (table, sessions) = (self.table.clone(), self.sessions.clone());
+            std::thread::spawn(move || handle_client(computer, ip("10.0.0.2"), table, sessions, fake_desktop));
+            let mut phone = Phone::new(phone);
+            let mut auth = json!({ "type": "auth", "token": token, "device_id": "phone" });
+            if let Some(channel) = channel {
+                auth["channel"] = json!(channel);
+            }
+            phone.send(auth);
+            phone
+        }
+
+        fn agent(&self) -> Phone {
+            let mut phone = self.connect(&self.token, Some("agent"));
+            assert_eq!(phone.answer(), json!({ "type": "auth_response", "ok": true }));
+            assert_eq!(phone.answer()["type"], "hello");
+            phone
+        }
+
+        fn terminal(&self) -> Phone {
+            let mut phone = self.connect(&self.token, None);
+            assert_eq!(phone.answer(), json!({ "type": "auth_response", "ok": true }));
+            assert_eq!(phone.answer()["type"], "prompt_info");
+            assert_eq!(phone.answer()["type"], "capabilities");
+            phone
+        }
+    }
+
+    fn output_until_complete(phone: &mut Phone) -> String {
+        let mut text = String::new();
+        loop {
+            let m = phone.answer();
+            match m["type"].as_str() {
+                Some("output") => text.push_str(m["text"].as_str().unwrap()),
+                Some("complete") => return text,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn keysym_whitelist_blocks_injection_and_flags() {
-        assert!(is_safe_keysym("Return"));
-        assert!(is_safe_keysym("ctrl+c"));
-        assert!(is_safe_keysym("alt+F4"));
-        assert!(is_safe_keysym("Page_Up"));
-        assert!(!is_safe_keysym(""));
-        assert!(!is_safe_keysym("--window"));
-        assert!(!is_safe_keysym("-k"));
-        assert!(!is_safe_keysym("'); Start-Process calc; ('"));
-        assert!(!is_safe_keysym("36\" & do shell script \"id"));
-        assert!(!is_safe_keysym("ctrl++c"));
+    fn agent_and_terminal_work_side_by_side() {
+        let server = Server::new();
+        let mut terminal = server.terminal();
+        terminal.send(json!({ "type": "command", "command": "sleep 1; echo from-the-terminal" }));
+
+        let mut agent = server.agent();
+        agent.call(1, "run_command", json!({ "command": "uname" }));
+        let r = agent.answer();
+        assert_eq!((&r["type"], &r["ok"]), (&json!("result"), &json!(true)), "not blocked by the terminal's command");
+
+        assert_eq!(output_until_complete(&mut terminal), "from-the-terminal\n");
+        assert!(agent.is_silent(), "the terminal's output stays with the terminal");
+        drop(agent);
+        terminal.send(json!({ "type": "command", "command": "echo still-here" }));
+        assert_eq!(output_until_complete(&mut terminal), "still-here\n");
     }
 
     #[test]
-    fn windows_and_macos_key_mappings_reject_arbitrary_strings() {
-        assert_eq!(windows_sendkeys_token("Enter").as_deref(), Some("{ENTER}"));
-        assert_eq!(windows_sendkeys_token("F5").as_deref(), Some("{F5}"));
-        assert_eq!(windows_sendkeys_token("a").as_deref(), Some("a"));
-        assert!(windows_sendkeys_token("F13").is_none());
-        assert!(windows_sendkeys_token("'); calc; ('").is_none());
-        assert_eq!(macos_virtual_keycode("Return"), Some(36));
-        assert!(macos_virtual_keycode("0; do shell script").is_none());
+    fn the_agent_never_creates_a_shell_session() {
+        let server = Server::new();
+        let mut agent = server.agent();
+        agent.send(json!({ "type": "command", "command": "echo x" }));
+        assert!(agent.is_silent());
+        assert!(server.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_agent_needs_the_same_token() {
+        let server = Server::new();
+        let mut phone = server.connect("wrong", Some("agent"));
+        assert_eq!(phone.answer(), json!({ "type": "auth_response", "ok": false }));
+        assert!(phone.next().is_none());
+        let mut phone = server.connect(&server.token, Some("something-else"));
+        assert_eq!(phone.answer(), json!({ "type": "auth_response", "ok": false }));
+        assert!(phone.next().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn revoke_closes_the_agent_and_stops_its_commands() {
+        let server = Server::new();
+        let mut agent = server.agent();
+        agent.call(1, "run_command", json!({ "command": "sleep 614.25" }));
+        let nonce = agent.answer()["approval"].as_str().unwrap().to_string();
+        agent.approve(1, &nonce, true);
+        assert!(eventually(|| is_running("614.25")));
+        server.table.revoke("phone");
+        while let Some(m) = agent.next() {
+            assert_ne!(m["type"], "result");
+        }
+        assert!(eventually(|| !is_running("614.25")));
+        assert!(eventually(|| server.table.live.lock().unwrap().is_empty()));
+        let mut again = server.connect(&server.token, Some("agent"));
+        assert_eq!(again.answer()["ok"], false);
+    }
+
+    #[test]
+    fn older_actions_still_answer_in_the_terminals_words() {
+        let action = |name: &str| Action {
+            name: name.to_string(),
+            at: None,
+            from: None,
+            to: None,
+            text: None,
+            direction: None,
+            amount: None,
+            key: None,
+        };
+        assert_eq!(handle_action(action("click")), "✗ click requires x and y coordinates");
+        assert_eq!(handle_action(action("nonsense")), "✗ Unknown action: nonsense");
+        let bad_key = Action { key: Some("--window".to_string()), ..action("press_key") };
+        assert_eq!(handle_action(bad_key), "✗ '--window' is not a key");
+        assert!(!handle_action(action("get_info")).starts_with('✗'));
     }
 }
