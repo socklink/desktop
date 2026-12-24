@@ -24,13 +24,17 @@ pub async fn list_pending_pair_requests(state: State<'_, AppState>) -> Result<Ve
 }
 
 #[tauri::command]
-pub async fn accept_pair_request(device_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.pairing.resolve(&device_id, PairDecision::Accept)
+pub async fn accept_pair_request(device_id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let result = state.pairing.resolve(&device_id, PairDecision::Accept);
+    app.emit("pair-request-resolved", &device_id).ok();
+    result
 }
 
 #[tauri::command]
-pub async fn reject_pair_request(device_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.pairing.resolve(&device_id, PairDecision::Reject)
+pub async fn reject_pair_request(device_id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let result = state.pairing.resolve(&device_id, PairDecision::Reject);
+    app.emit("pair-request-resolved", &device_id).ok();
+    result
 }
 
 #[tauri::command]

@@ -52,6 +52,10 @@
           "xdotool",
           "wmctrl",
           "flameshot",
+          "gstreamer1.0-tools",
+          "gstreamer1.0-pipewire",
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good",
           "v4l-utils",
           "v4l2loopback-dkms",
           "pulseaudio-utils"

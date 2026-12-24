@@ -381,11 +381,13 @@ fn finish_pair_request(
     ctx.app
         .emit("pair-request", &event)
         .map_err(|e| format!("Could not emit pair-request event: {e}"))?;
+    surface_pair_request(&ctx.app, &ctx.pairing, &event);
 
     let decision = match rx.recv_timeout(SESSION_TIMEOUT) {
         Ok(decision) => decision,
         Err(_) => {
             ctx.pairing.remove(&device_id);
+            let _ = ctx.app.emit("pair-request-resolved", &device_id);
             return Err("Pair request timed out".to_string());
         }
     };
@@ -432,6 +434,58 @@ fn finish_pair_request(
             },
         ),
     }
+}
+
+/// Make a pending pair request impossible to miss: bring the window forward
+/// and raise a desktop notification (with Accept/Reject buttons where the
+/// platform supports notification actions).
+fn surface_pair_request(app: &AppHandle, pairing: &Arc<PairingManager>, event: &PairRequestEvent) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+
+    let app = app.clone();
+    let pairing = pairing.clone();
+    let event = event.clone();
+    std::thread::spawn(move || {
+        let spaced = format!("{} {}", &event.code[..3], &event.code[3..]);
+        let mut n = notify_rust::Notification::new();
+        n.summary("Pairing request")
+            .body(&format!(
+                "{} ({}) wants to pair.\nCode: {spaced}\nAccept only if it matches the code on your phone.",
+                event.name, event.ip
+            ))
+            .timeout(notify_rust::Timeout::Milliseconds(60_000));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        n.action("accept", "Accept").action("reject", "Reject");
+
+        let Ok(handle) = n.show() else { return };
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        handle.wait_for_action(|action| {
+            let decision = match action {
+                "accept" => PairDecision::Accept,
+                "reject" => PairDecision::Reject,
+                "default" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                    return;
+                }
+                _ => return,
+            };
+            if pairing.resolve(&event.device_id, decision).is_ok() {
+                let _ = app.emit("pair-request-resolved", &event.device_id);
+            }
+        });
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            let _ = (handle, app, pairing);
+        }
+    });
 }
 
 fn keep_session_open(

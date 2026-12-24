@@ -2,6 +2,8 @@ import { createRootRoute, Outlet, useNavigate } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Titlebar } from "../components/layout/titlebar";
+import { PairModal } from "../components/layout/pair-modal";
+import { usePeers } from "../hooks/use-peers";
 
 export const Route = createRootRoute({
   component: RootComponent,
@@ -9,6 +11,8 @@ export const Route = createRootRoute({
 
 function RootComponent() {
   const navigate = useNavigate();
+  const { pending, resolvePairRequest } = usePeers();
+  const currentRequest = pending[0];
 
   useEffect(() => {
     const unlisten = listen("navigate-to-transfer-page", () => {
@@ -25,6 +29,9 @@ function RootComponent() {
       <div style={{ flex: 1, overflow: "hidden", position: "relative" }}>
         <Outlet />
       </div>
+      {currentRequest && (
+        <PairModal request={currentRequest} onResolve={resolvePairRequest} />
+      )}
     </div>
   );
 }

@@ -985,6 +985,61 @@ fn macos_virtual_keycode(k: &str) -> Option<u16> {
     }
 }
 
+type Point = Option<(i32, i32)>;
+
+/// Screen and input actions on Wayland. None means the generic handler should deal with the
+/// action: it isn't a screen action, or its arguments are missing or invalid.
+#[cfg(target_os = "linux")]
+fn wayland_action(
+    action: &str,
+    (at, from, to): (Point, Point, Point),
+    text: &Option<String>,
+    direction: &Option<String>,
+    amount: Option<i32>,
+    key: &Option<String>,
+) -> Option<String> {
+    use super::wayland_desktop::{run, Reply, Request, BTN_LEFT, BTN_RIGHT};
+
+    let click = |button, count| at.map(|(x, y)| Request::Click { x, y, button, count });
+    let (request, done) = match action {
+        "screenshot" => (Request::Screenshot, String::new()),
+        "click" => (click(BTN_LEFT, 1)?, format!("✓ Clicked at {:?}", at?)),
+        "double_click" => (click(BTN_LEFT, 2)?, format!("✓ Double-clicked at {:?}", at?)),
+        "right_click" => (click(BTN_RIGHT, 1)?, format!("✓ Right-clicked at {:?}", at?)),
+        "drag" => (
+            Request::Drag { from: from?, to: to? },
+            format!("✓ Dragged from {:?} to {:?}", from?, to?),
+        ),
+        "type" => {
+            let t = text.clone().filter(|t| t.len() <= 8192)?;
+            let done = format!("✓ Typed: {t}");
+            (Request::Type(t), done)
+        }
+        "key" => {
+            let k = key.clone().filter(|k| is_safe_keysym(k))?;
+            let done = format!("✓ Pressed key: {k}");
+            (Request::Key(k), done)
+        }
+        "scroll" => {
+            let amt = amount.unwrap_or(3).clamp(1, 100);
+            let up = direction.as_deref() == Some("up");
+            (
+                Request::Scroll(if up { -amt } else { amt }),
+                format!("✓ Scrolled {} by {}", if up { "up" } else { "down" }, amt),
+            )
+        }
+        _ => return None,
+    };
+    Some(match run(request) {
+        Ok(Reply::Done) => done,
+        Ok(Reply::Png(png)) => format!(
+            "✓ Screenshot:{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        ),
+        Err(e) => format!("✗ {action} failed: {e}"),
+    })
+}
+
 fn handle_action(
     action: &str,
     x: Option<i32>,
@@ -998,6 +1053,19 @@ fn handle_action(
     amount: Option<i32>,
     key: Option<String>,
 ) -> String {
+    // Advertised tool names differ from the original wire names; accept both.
+    let action = match action {
+        "type_text" => "type",
+        "press_key" => "key",
+        other => other,
+    };
+    #[cfg(target_os = "linux")]
+    if super::wayland_desktop::is_wayland() {
+        let points = (x.zip(y), from_x.zip(from_y), to_x.zip(to_y));
+        if let Some(result) = wayland_action(action, points, &text, &direction, amount, &key) {
+            return result;
+        }
+    }
     match action {
         "click" => {
             if let (Some(x), Some(y)) = (x, y) {

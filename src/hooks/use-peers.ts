@@ -46,12 +46,18 @@ export function usePeers() {
       })
     })
 
+    const unlistenResolvedPromise = listen<string>('pair-request-resolved', (event) => {
+      setPending((prev) => prev.filter((r) => r.deviceId !== event.payload))
+      refreshPeers()
+    })
+
     const unlistenActivePromise = listen('active-connections-changed', () => {
       refreshPeers()
     })
 
     return () => {
       unlistenPromise.then((fn) => fn()).catch(() => {})
+      unlistenResolvedPromise.then((fn) => fn()).catch(() => {})
       unlistenActivePromise.then((fn) => fn()).catch(() => {})
     }
   }, [refreshPeers])
